@@ -28,14 +28,19 @@ the family is ``moe``), ``tokenizer_sha256``, ``seed`` and ``schedule``.
 from __future__ import annotations
 
 import copy
+import difflib
 import hashlib
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from llmframework.errors import PreflightError, ValidationError
+from llmframework.errors import ManifestError, PreflightError, ScheduleError, ValidationError
+from llmframework.gates import DivergenceGate, Gate
+from llmframework.guardrails import Budget, StabilityPolicy
+from llmframework.licenses import canonical_license
 from llmframework.manifest import LicensePolicy, canonical_json
-from llmframework.stages import validate_stage
+from llmframework.stages import validate_curriculum, validate_stage
 
 SPEC_VERSION = 1
 MODES = ("base", "scratch")
@@ -46,6 +51,30 @@ ON_NAN = frozenset({"rollback", "abort"})
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _BLUEPRINT_SIZES = ("vocab_size", "d_model", "n_layers", "n_heads", "max_seq_len")
+
+# Every field a recipe may contain (P17). ``params`` is the one free-form field: a mapping
+# handed to the backend untouched. ``schedule`` and the parameters of a transform are
+# free-form too.
+_GUARDRAIL_FIELDS = frozenset({"loss_spike_factor", "window", "max_rollbacks", "min_router_entropy"})
+FIELDS: Mapping[str, frozenset[str]] = {
+    "recipe": frozenset({"spec", "name", "description", "init", "data", "budget", "abort", "stages"}),
+    "init": frozenset({"mode", "checkpoint", "revision", "tokenizer_sha256", "architecture_sha256",
+                       "transforms", "blueprint", "seed", "schedule"}),  # fmt: skip
+    "blueprint": frozenset({"family", *_BLUEPRINT_SIZES, "moe", "params"}),
+    "moe": frozenset({"experts", "top_k", "params"}),
+    "data": frozenset({"manifest", "licenses"}),
+    "budget": frozenset({"max_gpu_hours", "max_train_tokens"}),
+    "abort": _GUARDRAIL_FIELDS | {"on_nan"},
+    "stage": frozenset({"name", "kind", "method", "max_seq_len", "position_extension", "locks",
+                        "guardrail", "exit_gate", "params"}),  # fmt: skip
+    "lock": frozenset({"role", "id", "version", "sha256"}),
+    "guardrail": _GUARDRAIL_FIELDS,
+    "gate": frozenset({"metric", "higher_is_better", "floor", "max_regression"}),
+    "divergence_gate": frozenset({"reward_metric", "verified_metric", "max_gap"}),
+}
+# Fields the spec describes but nothing implements yet. Accepting them would be a promise
+# the tool does not keep, so they are rejected by name (P18).
+UNSUPPORTED = {"init.tokenizer_extension": "extending the tokenizer"}
 
 
 @dataclass(frozen=True)
@@ -97,6 +126,76 @@ class Recipe:
         licenses = self.doc["data"].get("licenses")
         return None if licenses is None else LicensePolicy(frozenset(licenses))
 
+    @property
+    def budget(self) -> Budget:
+        """The hard limits a run is stopped at (S5)."""
+        budget = self.doc["budget"]
+        return Budget(budget.get("max_gpu_hours"), budget.get("max_train_tokens"))
+
+    def stage(self, name: str) -> Mapping[str, Any]:
+        for stage in self.stages:
+            if stage.get("name") == name:
+                return stage
+        raise KeyError(f"no stage named {name!r}")
+
+    def guardrail(self, name: str) -> StabilityPolicy:
+        """The stability policy for a stage: its own guardrail, or the recipe's abort policy (C5)."""
+        return _stability_policy(self.stage(name).get("guardrail") or self.doc["abort"])
+
+    def gates(self, name: str) -> tuple[Gate | DivergenceGate, ...]:
+        """The exit gate a stage's checkpoint must pass to be promoted (C5, C6)."""
+        return tuple(_gate(entry) for entry in self.stage(name)["exit_gate"])
+
+
+def _stability_policy(source: Mapping[str, Any]) -> StabilityPolicy:
+    options = {key: source[key] for key in ("window", "max_rollbacks", "min_router_entropy") if key in source}
+    return StabilityPolicy(loss_spike_factor=source["loss_spike_factor"], **options)
+
+
+def _gate(entry: Mapping[str, Any]) -> Gate | DivergenceGate:
+    if "reward_metric" in entry:
+        return DivergenceGate(entry["reward_metric"], entry["verified_metric"], entry["max_gap"])
+    return Gate(entry["metric"], entry.get("higher_is_better", True), entry.get("floor"), entry.get("max_regression"))
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _gate_problem(entry: Any) -> str | None:
+    """Why an exit-gate entry cannot be used, or None."""
+    if not isinstance(entry, Mapping):
+        return "is not a mapping"
+    if "reward_metric" in entry:
+        if not all(isinstance(entry.get(key), str) and entry.get(key) for key in ("reward_metric", "verified_metric")):
+            return "needs reward_metric and verified_metric"
+        return None if _number(entry.get("max_gap")) else "needs a numeric max_gap"
+    if not isinstance(entry.get("metric"), str) or not entry.get("metric"):
+        return "needs a metric"
+    floor, regression = entry.get("floor"), entry.get("max_regression")
+    if floor is None and regression is None:
+        return "needs a floor or a max_regression, or it can never block"
+    if (floor is not None and not _number(floor)) or (regression is not None and not (_number(regression) and regression >= 0)):
+        return "floor must be a number and max_regression a number that is not negative"
+    if not isinstance(entry.get("higher_is_better", True), bool):
+        return "higher_is_better must be true or false"
+    return None
+
+
+def _guardrail_problem(source: Any) -> str | None:
+    if not isinstance(source, Mapping):
+        return "is not a mapping"
+    factor = source.get("loss_spike_factor")
+    if not (_number(factor) and factor > 1):
+        return "needs loss_spike_factor greater than 1"
+    for key in ("window", "max_rollbacks"):
+        if key in source and not (isinstance(source[key], int) and not isinstance(source[key], bool) and source[key] >= (key == "window")):
+            return f"{key} must be a whole number"
+    entropy = source.get("min_router_entropy")
+    if entropy is not None and not (_number(entropy) and 0 <= entropy <= 1):
+        return "min_router_entropy must be between 0 and 1"
+    return None
+
 
 def _is_hex(pattern: re.Pattern[str], value: Any) -> bool:
     return isinstance(value, str) and bool(pattern.fullmatch(value))
@@ -125,8 +224,12 @@ def parse_recipe(doc: Mapping[str, Any]) -> Recipe:
 
     Also: ``not_a_mapping``, ``unsupported_spec``, ``missing_name``, ``invalid_blueprint``,
     ``unknown_transform``, ``invalid_architecture_pin``, ``invalid_licenses``,
-    ``missing_stages``, ``duplicate_stage``, and the stage codes of
-    ``llmframework.stages.validate_stage``.
+    ``invalid_license`` (M7), ``missing_stages``, ``unknown_key`` (P17: a field the recipe
+    format does not have, usually a misspelling), ``unsupported_feature`` (P18),
+    ``invalid_guardrail``, ``invalid_gate``, and the stage and curriculum codes of
+    ``llmframework.stages`` (``missing_lock:<role>``, ``missing_exit_gate``,
+    ``context_not_monotonic``, ``duplicate_stage``, ...). A stage without its own guardrail
+    uses the recipe's abort policy (C5).
     """
     if not isinstance(doc, Mapping):
         raise ValidationError("a recipe must be a mapping", codes=["not_a_mapping"])
@@ -135,6 +238,24 @@ def parse_recipe(doc: Mapping[str, Any]) -> Recipe:
 
     def problem(code: str, message: str) -> None:
         problems.append((code, message))
+
+    def known(kind: str, path: str, mapping: Any) -> None:
+        """P17, P18: every field must be one the format defines and the tool implements."""
+        if not isinstance(mapping, Mapping):
+            return
+        for key in mapping:
+            where = f"{path}.{key}" if path else str(key)
+            if where in UNSUPPORTED:
+                problem("unsupported_feature", f"{where}: {UNSUPPORTED[where]} is not implemented yet")
+            elif key not in FIELDS[kind]:
+                close = difflib.get_close_matches(str(key), FIELDS[kind], n=1)
+                problem("unknown_key", f"{where} is not a recipe field" + (f"; did you mean {close[0]}?" if close else ""))
+
+    known("recipe", "", doc)
+    for section in ("init", "data", "budget", "abort"):
+        known(section, section, doc.get(section))
+    known("blueprint", "init.blueprint", _mapping(doc.get("init")).get("blueprint"))
+    known("moe", "init.blueprint.moe", _mapping(_mapping(doc.get("init")).get("blueprint")).get("moe"))
 
     if doc.get("spec") != SPEC_VERSION:
         problem("unsupported_spec", f"spec must be {SPEC_VERSION}, got {doc.get('spec')!r}")
@@ -219,23 +340,50 @@ def parse_recipe(doc: Mapping[str, Any]) -> Recipe:
     if not _is_hex(_HEX64, data.get("manifest")):  # P16
         problem("unpinned_manifest", "data.manifest must be a manifest id (64 hex), not a path or a name")
     licenses = data.get("licenses")
-    if licenses is not None and not (
-        isinstance(licenses, (list, tuple)) and licenses and all(isinstance(x, str) and x for x in licenses)
-    ):
-        problem("invalid_licenses", "data.licenses must be a non-empty list of licence identifiers")
+    if licenses is not None:
+        if not (isinstance(licenses, (list, tuple)) and licenses):
+            problem("invalid_licenses", "data.licenses must be a non-empty list of licence identifiers")
+        else:
+            for entry in licenses:
+                try:
+                    canonical_license(entry)  # M7
+                except ManifestError as error:
+                    problem("invalid_license", f"data.licenses: {error}")
 
     if not stages:
         problem("missing_stages", "the recipe needs at least one stage")
-    seen: set[Any] = set()
-    for stage in stages:
-        if stage.get("name") in seen:
-            problem("duplicate_stage", f"stage name {stage.get('name')} is used twice")
-        seen.add(stage.get("name"))
+    default_guardrail = abort if _guardrail_problem(abort) is None else None
+    for index, stage in enumerate(stages):
+        label = f"stages[{index}]" + (f" ({stage['name']})" if stage.get("name") else "")
+        known("stage", label, stage)
+        for lock in stage.get("locks") or ():
+            known("lock", f"{label}.locks", lock)
+        if "guardrail" in stage:
+            known("guardrail", f"{label}.guardrail", stage["guardrail"])
+            trouble = _guardrail_problem(stage["guardrail"])
+            if trouble:
+                problem("invalid_guardrail", f"{label}.guardrail {trouble}")
+        gates = stage.get("exit_gate")
+        for entry in gates if isinstance(gates, (list, tuple)) else ():
+            known("divergence_gate" if isinstance(entry, Mapping) and "reward_metric" in entry else "gate",
+                  f"{label}.exit_gate", entry)  # fmt: skip
+            trouble = _gate_problem(entry)
+            if trouble:
+                problem("invalid_gate", f"{label}.exit_gate entry {trouble}")
+        if gates is not None and not isinstance(gates, (list, tuple)):
+            problem("invalid_gate", f"{label}.exit_gate must be a list of gates")
         try:
             validate_stage(stage)
         except ValidationError as error:
             for code in error.codes:
                 problem(code, str(error))
+    try:  # C1, C3–C5. C2 (positions) is checked above for scratch and at preflight for base.
+        inherited = [stage if stage.get("guardrail") or default_guardrail is None
+                     else {**stage, "guardrail": default_guardrail} for stage in stages]  # fmt: skip
+        validate_curriculum(inherited, max_positions=math.inf)
+    except ScheduleError as error:
+        for code in error.codes:
+            problem(code, str(error))
 
     if problems:
         messages = list(dict.fromkeys(message for _, message in problems))
@@ -292,7 +440,11 @@ def preflight(recipe: Recipe, *, tokenizer: TokenizerInfo, checkpoint: Checkpoin
                 problems.append(("architecture_mismatch",
                                  f"moe_upcycle needs a dense checkpoint; this one is {checkpoint.family}"))  # fmt: skip
         policy = recipe.license_policy
-        if policy is not None and checkpoint.license not in policy.allowed:  # P7
+        try:
+            checkpoint_license = canonical_license(checkpoint.license)
+        except ManifestError:
+            checkpoint_license = None  # not a licence identifier: cannot be on any allow-list
+        if policy is not None and checkpoint_license not in policy.allowed:  # P7
             problems.append(("license_not_allowed",
                              f"the checkpoint's licence {checkpoint.license} is not on the recipe's allow-list"))  # fmt: skip
         positions = checkpoint.max_positions

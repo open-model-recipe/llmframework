@@ -13,8 +13,8 @@ around training works and is tested on a CPU: converting raw files into pinned s
 validating a recipe, estimating VRAM and GPU-hours, deterministic data order with exact
 resume, stability guardrails, post-training locks and promotion gates. What is missing is
 the adapter that hands a recipe to a training engine, so the tool cannot train a model yet.
-The estimator's activation-memory constants are uncalibrated placeholders until a backend
-can measure real steps.
+The estimator's own constants are uncalibrated placeholders; a short benchmark on your
+device replaces them with measurements (see below).
 
 | Read | For |
 |---|---|
@@ -36,6 +36,9 @@ can measure real steps.
 | CSV, TSV | `.csv` `.tsv` | one record per row | a `text` column or a mapping |
 | Excel | `.xlsx` `.xlsm` `.xls` | one record per row, sheet by sheet | `openpyxl` / `xlrd`, and a `text` column or a mapping |
 
+Licences are SPDX identifiers (`Apache-2.0`, `CC-BY-4.0`, ...) or `LicenseRef-<name>`; a
+source with no licence is kept but quarantined, and a misspelt one is an error.
+
 Legacy binary Word files (`.doc`) are not read: they are rejected as `needs_conversion`, so
 save them as `.docx` first. Anything a file cannot give is reported with a reason; nothing
 is dropped silently.
@@ -54,6 +57,26 @@ report = convert(
 )
 print(report.manifest.id, report.records, report.rejections)
 ```
+
+## Estimating VRAM and GPU-hours
+
+```python
+from llmframework import benchmark
+from llmframework.estimate import Workload, estimate
+
+workload = Workload(params=7.3e9, train_tokens=5e7, seq_len=2048, batch_size=1,
+                    d_model=4096, n_layers=32, method="qlora")
+hardware = benchmark.detect_hardware()
+calibration = benchmark.run(workload, hardware)        # about a minute; needs PyTorch
+result = estimate(workload, hardware, calibration=calibration)
+print(result.verdict, result.vram_gib, result.gpu_hours, *result.assumptions, sep="\n")
+```
+
+The benchmark trains a shallow copy of the model (same width, context, batch size and
+method, random weights) at a few depths and extrapolates to the full depth, so it needs no
+download and works even when the full model would not fit. Without it, `estimate(workload,
+hardware)` gives an analytic estimate from a device's rated FLOP/s. Every estimate is a
+range and lists what it assumed. `pip install "llmframework[bench]"` adds PyTorch.
 
 ## Install and run the tests
 

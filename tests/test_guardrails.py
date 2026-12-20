@@ -72,3 +72,21 @@ def test_dense_models_have_no_router_to_check():
     monitor = StabilityMonitor(StabilityPolicy(loss_spike_factor=3.0, window=10))
     for step in range(30):
         assert monitor.observe(step, 2.0) is Action.CONTINUE
+
+
+def test_a_run_stops_when_its_budget_is_spent():
+    """S5: the estimate is a forecast; the budget is the limit."""
+    from llmframework.guardrails import Budget
+
+    budget = Budget(max_gpu_hours=10.0)
+    assert budget.check(gpu_hours=10.0, train_tokens=1.0e12) is Action.CONTINUE, "no token limit was set"
+    assert budget.check(gpu_hours=10.01, train_tokens=0.0) is Action.ABORT
+    assert Budget(max_train_tokens=100.0).check(gpu_hours=999.0, train_tokens=101.0) is Action.ABORT
+
+
+@pytest.mark.parametrize("spent", [math.nan, math.inf])
+def test_a_spend_that_cannot_be_measured_stops_the_run(spent):
+    """S5: fail closed."""
+    from llmframework.guardrails import Budget
+
+    assert Budget(max_gpu_hours=10.0).check(gpu_hours=spent, train_tokens=0.0) is Action.ABORT

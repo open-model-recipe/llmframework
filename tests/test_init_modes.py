@@ -226,3 +226,136 @@ def test_scratch_vocab_must_match_the_tokenizer(scratch_doc):
 def test_scratch_tokenizer_hash_must_match(scratch_doc):
     """P11: right size, wrong tokenizer."""
     assert "tokenizer_mismatch" in blocked(scratch_doc, tokenizer=TokenizerInfo(OTHER_TOKENIZER, 32000))
+
+
+# ------------------------------------------------------ strict fields, stages and gates
+
+GATE = {"metric": "eval_loss", "higher_is_better": False, "max_regression": 0.02}
+
+
+def test_a_misspelt_field_is_rejected_not_ignored(base_doc):
+    """P17: `licences` for `licenses` used to drop the allow-list, allowing every licence."""
+    base_doc["data"]["licences"] = base_doc["data"].pop("licenses")
+    with pytest.raises(ValidationError) as caught:
+        parse_recipe(base_doc)
+    assert "unknown_key" in caught.value.codes
+    assert "data.licences" in str(caught.value) and "did you mean licenses?" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("bugdet",),
+        ("init", "revison"),
+        ("budget", "max_gpu_hrs"),
+        ("abort", "loss_spike"),
+        ("stages", 0, "max_seqlen"),
+        ("stages", 0, "exit_gate", 0, "max_regresion"),
+    ],
+)
+def test_unknown_fields_are_rejected_at_every_level(base_doc, path):
+    """P17"""
+    target = base_doc
+    for step in path[:-1]:
+        target = target[step]
+    target[path[-1]] = 1
+    assert "unknown_key" in invalid(base_doc)
+
+
+def test_free_form_params_are_passed_through(base_doc, scratch_doc):
+    """P17: `params` is the one place for backend-specific settings."""
+    base_doc["stages"][0]["params"] = {"learning_rate": 2.0e-4, "lora_rank": 16}
+    scratch_doc["init"]["blueprint"]["params"] = {"activation": "swiglu"}
+    assert parse_recipe(base_doc).stages[0]["params"]["lora_rank"] == 16
+    assert parse_recipe(scratch_doc).mode == "scratch"
+
+
+def test_a_feature_that_is_not_implemented_is_refused_by_name(base_doc):
+    """P18: accepting it would promise something the tool does not do."""
+    base_doc["init"]["tokenizer_extension"] = {"add": ["<tool>"]}
+    with pytest.raises(ValidationError) as caught:
+        parse_recipe(base_doc)
+    assert caught.value.codes == ("unsupported_feature",)
+
+
+def test_recipe_licences_must_be_real_identifiers(base_doc):
+    """M7"""
+    base_doc["data"]["licenses"] = ["Apache-2.0", "creative commons"]
+    assert "invalid_license" in invalid(base_doc)
+    base_doc["data"]["licenses"] = ["apache-2.0"]
+    assert parse_recipe(base_doc).license_policy.allowed == frozenset({"Apache-2.0"})
+
+
+def test_every_stage_needs_an_exit_gate(base_doc):
+    """C5, C6: a stage with no gate could never be promoted, or would be promoted unchecked."""
+    del base_doc["stages"][0]["exit_gate"]
+    assert "missing_exit_gate" in invalid(base_doc)
+    base_doc["stages"][0]["exit_gate"] = []
+    assert "missing_exit_gate" in invalid(base_doc)
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        {"metric": "eval_loss"},  # neither a floor nor a tolerance: it can never block
+        {"floor": 0.5},
+        {"metric": "eval_loss", "max_regression": -0.1},
+        {"metric": "eval_loss", "floor": "high"},
+        {"reward_metric": "reward", "verified_metric": "verified"},
+        "eval_loss",
+    ],
+)
+def test_a_gate_that_cannot_block_is_rejected(base_doc, gate):
+    """C5"""
+    base_doc["stages"][0]["exit_gate"] = [gate]
+    assert "invalid_gate" in invalid(base_doc)
+
+
+def test_a_stage_uses_the_recipes_abort_policy_unless_it_has_its_own_guardrail(base_doc):
+    """C5"""
+    base_doc["stages"].append(
+        {"name": "long", "kind": "sft", "max_seq_len": 8192, "exit_gate": [GATE],
+         "guardrail": {"loss_spike_factor": 2.0, "max_rollbacks": 1}}  # fmt: skip
+    )
+    recipe = parse_recipe(base_doc)
+    assert recipe.guardrail("sft").loss_spike_factor == 3.0
+    assert (recipe.guardrail("long").loss_spike_factor, recipe.guardrail("long").max_rollbacks) == (2.0, 1)
+    base_doc["stages"][1]["guardrail"] = {"loss_spike_factor": 0.5}
+    assert "invalid_guardrail" in invalid(base_doc)
+
+
+def test_exit_gates_become_the_gates_that_promotion_evaluates(base_doc):
+    """C5, G1, G9: what the recipe declares is what gets enforced."""
+    from llmframework.gates import DivergenceGate, EvalReport, Gate, evaluate_promotion
+
+    base_doc["stages"][0]["exit_gate"] = [
+        GATE,
+        {"metric": "schema_validity", "floor": 0.99},
+        {"reward_metric": "train_reward", "verified_metric": "verified_success", "max_gap": 0.1},
+    ]
+    gates = parse_recipe(base_doc).gates("sft")
+    assert gates == (
+        Gate("eval_loss", higher_is_better=False, max_regression=0.02),
+        Gate("schema_validity", floor=0.99),
+        DivergenceGate("train_reward", "verified_success", 0.1),
+    )
+    baseline = EvalReport({"eval_loss": 2.0, "schema_validity": 0.995, "train_reward": 0.5, "verified_success": 0.4})
+    worse = EvalReport({"eval_loss": 2.2, "schema_validity": 0.995, "train_reward": 0.5, "verified_success": 0.4})
+    assert not evaluate_promotion(worse, baseline, gates).promoted
+
+
+def test_stage_order_is_checked_in_the_recipe(base_doc):
+    """C1, C3, C4: the curriculum rules apply to every recipe, not only when asked."""
+    stage = base_doc["stages"][0]
+    base_doc["stages"] = [stage, {**stage, "max_seq_len": 2048}, {**stage, "name": "big", "max_seq_len": 65536}]
+    assert {"duplicate_stage", "context_not_monotonic", "context_growth_too_large"} <= set(invalid(base_doc))
+
+
+def test_the_recipes_budget_is_the_runs_hard_limit(base_doc):
+    """S5"""
+    from llmframework.guardrails import Action
+
+    budget = parse_recipe(base_doc).budget
+    assert budget.check(gpu_hours=39.9, train_tokens=4.0e7) is Action.CONTINUE
+    assert budget.check(gpu_hours=40.1, train_tokens=4.0e7) is Action.ABORT
+    assert budget.check(gpu_hours=1.0, train_tokens=5.1e7) is Action.ABORT

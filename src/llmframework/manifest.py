@@ -14,9 +14,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
 from llmframework.errors import ManifestError, TamperError
+from llmframework.licenses import UNKNOWN_LICENSE, canonical_license
 
 SPEC_VERSION = 1
-UNKNOWN_LICENSE = "UNKNOWN"
 QUARANTINE_UNKNOWN_LICENSE = "unknown_license"
 
 
@@ -91,8 +91,9 @@ def build_manifest(root: Path, entries: Sequence[Mapping[str, Any]], parent: str
     """Hash the files named by ``entries`` (``path``, ``license``, optional ``quarantine`` and
     ``lineage``) under ``root``.
 
-    Raises ``ManifestError(codes=["missing_license"])`` if an entry has no licence (M6). An
-    entry whose licence is ``UNKNOWN`` is quarantined as ``unknown_license``.
+    Raises ``ManifestError(codes=["missing_license"])`` if an entry has no licence (M6) and
+    ``invalid_license`` if it is not a licence identifier (M7). An entry whose licence is
+    ``UNKNOWN`` is quarantined as ``unknown_license``.
     """
     root = Path(root)
     problems: list[tuple[str, str]] = []
@@ -105,6 +106,11 @@ def build_manifest(root: Path, entries: Sequence[Mapping[str, Any]], parent: str
         license_id = entry.get("license")
         if not isinstance(license_id, str) or not license_id.strip():
             problems.append(("missing_license", f"{path}: no licence given"))
+            continue
+        try:
+            license_id = canonical_license(license_id, allow_unknown=True)
+        except ManifestError as error:
+            problems.append(("invalid_license", f"{path}: {error}"))
             continue
         if path in shards:
             problems.append(("duplicate_shard", f"{path}: listed more than once"))
@@ -191,7 +197,14 @@ def quarantine_shard(manifest: Manifest, path: str, reason: str) -> Manifest:
 
 @dataclass(frozen=True)
 class LicensePolicy:
+    """The licences a recipe may train on. Identifiers are checked and stored in canonical
+    form (M7): a misspelt entry is an error, not an allow-list that silently matches nothing."""
+
     allowed: frozenset[str]
+
+    def __post_init__(self) -> None:
+        canonical = frozenset(canonical_license(entry, allow_unknown=True) for entry in self.allowed)
+        object.__setattr__(self, "allowed", canonical)
 
 
 @dataclass(frozen=True)

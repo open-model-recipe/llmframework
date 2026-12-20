@@ -39,8 +39,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from llmframework.errors import ManifestError
+from llmframework.licenses import UNKNOWN_LICENSE, canonical_license
 from llmframework.manifest import (
-    UNKNOWN_LICENSE,
     Manifest,
     build_manifest,
     canonical_json,
@@ -491,12 +491,15 @@ def _expand(sources: Sequence[Source]) -> list[Source]:
     files: dict[str, Source] = {}
     for source in sources:
         path = Path(source.path)
+        # No licence is recorded as UNKNOWN and quarantined (I6); a wrong one is an error (M7).
+        blank = source.license is None or not str(source.license).strip()
+        license_id = UNKNOWN_LICENSE if blank else canonical_license(source.license)
         found = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
         for file in found:
             key = os.path.normcase(os.path.abspath(file))
             if key in files:
                 raise ValueError(f"{file} is listed more than once")
-            files[key] = Source(Path(os.path.abspath(file)), source.license, source.mapping)
+            files[key] = Source(Path(os.path.abspath(file)), license_id, source.mapping)
     return list(files.values())
 
 
@@ -567,7 +570,9 @@ def convert(
 
     Deterministic (I2), accounts for every input (I1), and never mixes licences in a shard.
     Writes ``shards/*.jsonl`` and ``manifest.json``. ``out_dir`` must not already hold
-    shards: raises ``ManifestError(codes=["output_not_empty"])``.
+    shards: raises ``ManifestError(codes=["output_not_empty"])``. A source whose licence is
+    not a licence identifier raises ``ManifestError(codes=["invalid_license"])`` before
+    anything is written (M7).
 
     A file that yields no record gets exactly one whole-file rejection, so
     ``discovered == converted + whole-file rejections``.
@@ -590,7 +595,7 @@ def convert(
         if extractor is None:
             rejections.append(Rejection(shown, None, "unsupported_format"))  # I7
             continue
-        license_id = file.license if file.license and file.license.strip() else UNKNOWN_LICENSE
+        license_id = file.license
         written = 0
         partial: list[Rejection] = []
         try:

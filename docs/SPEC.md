@@ -1,10 +1,26 @@
 # llmframework — specification
 
-**Version 0.3.** The core described here is implemented and the contract tests in `tests/`
-pass. Not implemented: backend adapters (§12), the probe (§4.3) and the run record (§8).
+**Version 0.5.** The core described here is implemented and the contract tests in `tests/`
+pass. Not implemented: backend adapters (§12), the real-model probe (§4.3) and the run
+record (§8).
 
 Words in capitals (MUST, MUST NOT, SHOULD) are requirements. Every requirement that a
 machine can check has an ID such as `M3`; the test that enforces it cites the same ID.
+
+## What changed from v0.4
+
+The open decisions are settled (§13), and five gaps found during implementation are closed:
+
+1. **Strict recipes** (`P17`, `P18`): unknown and unimplemented fields are rejected.
+2. **Stage checks in every recipe** (`C5`): guardrail inheritance, required exit gates.
+3. **Licence identifiers** (`M7`): SPDX ids, `LicenseRef-*` or `UNKNOWN`.
+4. **Token census** (§4.1, `T1`–`T4`).
+5. **Budget** (`E18`, `S5`): a warning at recommendation time and a hard stop at run time.
+
+## What changed from v0.3
+
+1. **Calibration benchmark** (§4.5, new, `E10`–`E17`): a short benchmark on the user's own
+   device replaces the estimator's heuristics with measurements.
 
 ## What changed from v0.2
 
@@ -99,6 +115,12 @@ Initialise a new dense or MoE model.
 - `P14` A budget (`max_gpu_hours` and/or `max_train_tokens`) is REQUIRED.
 - `P15` An abort policy (loss-spike factor, NaN behaviour) is REQUIRED.
 - `P16` The data manifest MUST be pinned by its id.
+- `P17` A recipe MUST NOT contain a field the format does not define. A misspelt field is
+  an error naming the field and the closest valid one, never something silently ignored:
+  `licences` for `licenses` would otherwise remove the licence allow-list. `params`
+  (in a stage or a blueprint) is the one free-form mapping, passed to the backend untouched.
+- `P18` A field the spec describes but the tool does not implement is rejected by name
+  (`unsupported_feature`). Today: `tokenizer_extension`.
 - Preflight collects **all** problems and reports them together, each with a stable code.
 
 ## 4. Sizing and resource estimation
@@ -108,11 +130,22 @@ GPU-hours, wall-clock time, and the assumptions behind each number.
 
 ### 4.1 Inputs
 
-- **Data**: token count `D` from the manifest's token census for the chosen tokenizer,
-  times the number of epochs.
+- **Data**: token count `D` from the token census for the chosen tokenizer, times the
+  number of epochs.
 - **Resources**: a hardware profile (device name, VRAM, device count, peak FLOP/s at the
   training precision) and a budget in GPU-hours.
 - **Intent**: mode, method (`full`, `lora`, `qlora`), context length, batch size.
+
+The **token census** counts the tokens in each shard for one tokenizer. The tokenizer is a
+plug-in (any function from text to a count), so the core imports no tokenizer library.
+
+- `T1` With a tokenizer, the census is exact and records the tokenizer's hash. Without
+  one, it is an approximation (UTF-8 bytes of text ÷ 4).
+- `T2` The total counts only the shards a recipe would train on: quarantined shards are
+  neither read nor counted, and the licence policy is applied.
+- `T3` A census belongs to one manifest id and is kept beside the manifest, one file per
+  tokenizer. Counting tokens never changes the manifest id.
+- `T4` An approximate count says so wherever it is used.
 
 ### 4.2 Compute
 
@@ -151,11 +184,15 @@ overhead    = runtime context + fragmentation margin
   micro-batch with accumulation, LoRA, QLoRA, shorter context, smaller model, more devices.
 - `E8` Every estimate lists its assumptions. The user is never shown a bare number.
 
-The activation term is the least certain part. Its constants are **placeholders** until
-calibrated, so the design is *estimate, then measure*: a `probe` runs a few real steps,
-records peak memory and tokens per second, and replaces the analytic figures. Preflight
-blocks when a probe peaks above 95% of VRAM. Probe results are stored so the constants
-improve over time.
+The activation term is the least certain part, and its constants are **placeholders**. So
+there are three levels of confidence, and every estimate states which it is:
+
+1. **Analytic**: the formulas above. Needs no hardware; the only option when planning for a
+   device you are not on.
+2. **Calibrated** (§4.5): a short benchmark of a shallow copy of the model on the actual
+   device. Seconds to a minute, nothing downloaded.
+3. **Measured**: a `probe` of the real model for a few steps, run by the backend before
+   training. Preflight blocks when a probe peaks above 95% of VRAM. Not implemented yet.
 
 ### 4.4 Choosing a size
 
@@ -167,6 +204,53 @@ improve over time.
   then `lora`, then `qlora`.
 - `E9` A recommendation always fits VRAM and budget. If nothing fits, the tool raises an
   error naming the shortfall. It never silently picks something that does not fit.
+- `E18` "Fits the budget" means the *expected* GPU-hours. When the upper bound exceeds the
+  budget, the recommendation carries a warning. The budget itself is enforced at run time
+  (`S5`).
+
+### 4.5 Calibration benchmark
+
+Step time and peak memory both grow linearly with the number of layers. The benchmark
+therefore trains a copy of the model with the real width, context length, batch size and
+method, but only a few layers, at two or more depths (default 2, 4 and 6). A straight line
+through the measurements gives the cost of one layer and the fixed overhead; the full
+depth is an extrapolation. The copy has random weights, so nothing is downloaded, and it
+runs on a device the full model would not fit on.
+
+The result is a **calibration**: a small JSON record of the device, software versions,
+benchmarked shape and raw measurements, identified by its SHA-256. The estimator stays
+pure: it takes a calibration as an optional input. Only the code that runs the benchmark
+needs a training library (`pip install llmframework[bench]`).
+
+- `E10` With a calibration, GPU-hours come from the measured speed. The device's rated
+  FLOP/s and the MFU range play no part, and the rated figure may be omitted. The
+  constant used to count FLOPs cancels, so the LoRA heuristic no longer matters.
+- `E11` With a calibration that measured memory, activation memory is one layer's measured
+  working memory times the real depth, and fragmentation is as measured. Weights,
+  gradients and optimizer state remain arithmetic (`E4` still holds).
+- `E12` A calibrated estimate is still a range. It is never narrower than the timing noise
+  and the miss of the straight-line fit, and it adds stated margins for what a benchmark
+  cannot see (data loading, checkpoints, evaluation) and for the copy not being the real
+  architecture. Measurements that do not grow with depth are rejected, not extrapolated.
+- `E13` A calibration applies only to the device it ran on and to a workload with the same
+  width, context length, batch size, method, gradient checkpointing and precision. Depth
+  and dataset size may differ. Anything else is refused.
+- `E14` Every estimate states its basis (`analytic` or `calibrated`) and, when calibrated,
+  the device, the date, the depths and the calibration id.
+- `E15` Depths run smallest first. Running out of memory is a result, not a failure: it is
+  recorded, and the verdict is `exceeds` whatever the formulas say.
+- `E16` A calibration file whose content no longer matches its id is rejected.
+- `E17` A size recommendation uses the calibration that applies to each option and the
+  analytic estimate otherwise. Only the recommended option is benchmarked, not the whole
+  ladder; if the measurement changes the pick, the new pick is benchmarked in turn.
+
+Timing uses the fastest measured step at each depth, because interference only ever slows
+a step down; the gap between the fastest and the typical step is the noise in `E12`.
+
+Limits: the copy is a generic transformer, not the real architecture. QLoRA is benchmarked
+as LoRA, so the cost of 4-bit weights is not in the measured speed. A CPU run measures
+speed but not memory. Multi-device scaling is assumed, not measured. Calibrations are
+cached by device, software and shape, and can be shared between users of the same device.
 
 ## 5. Data ingestion
 
@@ -225,6 +309,11 @@ A manifest lists shards: `{path, sha256, bytes, records, license, quarantine, li
 - `M5` Manifests are immutable. Any change (including quarantining a shard) produces a new
   manifest whose `parent` is the old id.
 - `M6` Every shard MUST have a licence. A missing licence is an error at build time.
+- `M7` A licence is an SPDX identifier, `LicenseRef-<name>` for a licence SPDX does not
+  list, or `UNKNOWN` (which always means quarantine). Identifiers are matched without
+  regard to case and stored in SPDX's spelling, so `apache-2.0` and `Apache-2.0` are one
+  licence; free text and SPDX expressions are rejected. This applies to manifests,
+  ingestion sources, licence policies and recipes. The SPDX list is bundled.
 
 Licence and quarantine:
 
@@ -277,6 +366,8 @@ collapse for MoE (expert-load entropy below a threshold), and budget overrun.
 - `S3` After `max_rollbacks` the run aborts. The count is for the whole run and never
   resets.
 - `S4` Router collapse triggers a rollback; balanced load does not.
+- `S5` A run stops when its budget (GPU-hours or training tokens) is spent. A spend that
+  cannot be measured also stops it.
 - A rollback MUST restore the dataloader state **and** change something (skip the offending
   batches or scale the learning rate). The change is written to the run record.
 
@@ -331,7 +422,10 @@ no network by default, enforces time and resource limits, and logs the full traj
   position-extension method.
 - `C3` Growth per stage is capped (`max_growth`, default 4×).
 - `C4` Stage names are unique.
-- `C5` Every stage declares a guardrail and an exit gate.
+- `C5` Every stage has a guardrail and an exit gate. A stage without its own guardrail
+  uses the recipe's abort policy. The exit gate is required, and each of its entries must
+  be able to block: a metric with a floor or a regression tolerance, or a divergence gate.
+  These rules, and `C1`, `C3` and `C4`, are checked whenever a recipe is parsed.
 - `C6` Stages cannot be skipped: stage *k* needs the promoted checkpoint of stage *k−1*.
 - Context extension SHOULD include a short-context regression gate, so longer context is
   not bought with worse short-context quality.
@@ -382,21 +476,27 @@ and exports a checkpoint.
 Not yet verified: whether Olmo-core is suitable for adapting a released checkpoint, or
 only for pretraining. v0.1 listed it for both; this draft assumes pretraining only.
 
-## 13. Open decisions
+## 13. Decisions
 
-1. ~~Name and licence.~~ Settled: `llmframework`, in the `open-model-recipe`
-   organisation, under Apache-2.0.
-2. **PDF extractor**: implemented with `pypdf` (BSD-3-Clause) as an optional dependency.
-   Provisional: extractors are plug-ins, so `pdfminer.six` can replace it. PyMuPDF
-   extracts better but is AGPL-3.0, which would constrain the whole project.
-3. **Shard format**: uncompressed JSONL (simple, deterministic) now; Parquet or zstd later?
-4. **Verification cost**: hashing a multi-terabyte corpus before every run is slow. Allow a
-   cached attestation, or hash while streaming?
-5. **Unverified rewards**: strictly zero (this draft), or allowed as bounded shaping?
-6. **Hardware table**: who maintains peak-FLOP/s figures, and from which source?
-7. **What "upscaling" covers**: this draft includes MoE upcycling and depth up-scaling.
-8. **Legacy `.doc`**: rejected for now. Reading it needs either a converter such as
-   LibreOffice on the machine (which makes the output depend on that installation) or a
-   binary-format parser that would have to be proven against real files.
-9. **Budget check**: a recommendation must fit the *expected* GPU-hours. Should it have to
-   fit the upper bound instead?
+Settled on 2026-12-20. Each records what was decided and whether it is in the code yet.
+
+| # | Question | Decision | In the code |
+|---|---|---|---|
+| 1 | Name and licence | `llmframework`, organisation `open-model-recipe`, Apache-2.0 | yes |
+| 2 | PDF extractor | `pypdf` (BSD-3-Clause), optional. PyMuPDF is ruled out: AGPL-3.0 | yes |
+| 3 | Shard format | Uncompressed JSONL is the form every hash is defined over. zstd may be added as a storage encoding only. No Parquet: its bytes vary between library versions | yes (JSONL) |
+| 4 | Verification cost | Every shard is hashed in full at ingestion and before a release promotion. For ordinary runs, bytes are verified as they are read, and a cached attestation may skip the up-front pass | full verification only; verify-while-reading and attestations need a backend |
+| 5 | Unverified rewards | Strictly rejected (`R1`). Bounded shaping may be revisited once an RL backend exists, only as a separate capped channel that never counts toward a gate | yes |
+| 6 | Hardware table | None is maintained. Calibrations (§4.5) are the source and may be shared; a hand-entered FLOP/s figure is an unverified fallback | yes |
+| 7 | What "upscaling" covers | MoE upcycling and depth up-scaling. Width expansion and model merging are out of scope for v1 | validated only; applying a transform needs a backend |
+| 8 | Legacy `.doc` | Rejected with `needs_conversion` (`I10`) | yes |
+| 9 | Budget check | A recommendation must fit the expected GPU-hours; it warns when the upper bound does not (`E18`); the budget is a hard stop at run time (`S5`) | yes; the stop is enforced by whatever runs the training |
+| 10 | Unknown recipe fields | Rejected (`P17`) | yes |
+| 11 | Described but unimplemented features | Rejected by name (`P18`); today that is `tokenizer_extension` | yes |
+| 12 | Stage guardrails and exit gates | Checked in every recipe; the abort policy is the default guardrail; an exit gate is required (`C5`) | yes |
+| 13 | Token counts | A census beside the manifest, per tokenizer, with a labelled approximation as fallback (`T1`–`T4`) | yes |
+| 14 | Licence identifiers | SPDX ids, `LicenseRef-*`, or `UNKNOWN` (`M7`) | yes |
+| 15 | First backend | The reference adapter (`transformers` + PEFT), training a tiny model on a CPU in CI, before any real backend | not started |
+
+Known gap: §3.1 says the router-collapse guardrail is mandatory for `moe_upcycle`. Recipe
+validation does not enforce that yet.

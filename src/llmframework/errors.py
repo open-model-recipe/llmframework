@@ -37,6 +37,10 @@ class ResourceError(RecipeError):
     """Nothing fits the available memory or budget."""
 
 
+class CalibrationError(RecipeError):
+    """A benchmark calibration is unusable, edited, or was made for something else."""
+
+
 class ResumeError(RecipeError):
     """A saved loader state does not belong to this manifest or configuration."""
 

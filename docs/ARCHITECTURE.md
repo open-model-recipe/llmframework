@@ -46,6 +46,10 @@ src/llmframework/
   ingest.py          Source, convert(): raw files → shards + manifest
   recipe.py          parse_recipe() static validation; preflight() against the world
   estimate.py        Workload, Hardware, estimate(), recommend()
+  census.py          TokenCensus: tokens per shard for one tokenizer, kept beside the manifest
+  licenses.py        SPDX licence identifiers and their canonical spelling
+  calibrate.py       Calibration: a benchmark's measurements and the arithmetic on them (pure)
+  benchmark.py       runs the calibration benchmark; the only module that needs PyTorch
   dataloader.py      DeterministicLoader: batch(step) is a pure function; resume
   guardrails.py      StabilityMonitor: spike, NaN, router collapse → rollback / abort
   stages.py          locks (constitution, teacher, judge), curriculum ordering
@@ -68,6 +72,10 @@ tests/
   test_estimate.py            E1–E9
   test_ingest.py              I1–I8
   test_ingest_formats.py      I9–I12
+  test_calibrate.py           E10–E17, with synthetic measurements
+  test_census.py              T1–T4
+  test_licenses.py            M7
+  test_benchmark.py           the benchmark itself (skipped without PyTorch)
   test_pipeline.py            the slice end to end
 ```
 
@@ -118,6 +126,7 @@ Done (the core, all of it tested on a CPU):
 Still to do:
 
 6. Reference backend (`transformers` + PEFT) and a real end-to-end training run.
-7. The probe, to replace the estimator's placeholder constants with measurements.
+7. The real-model probe before training. (The calibration benchmark, which measures a
+   shallow copy of the model, is done: `calibrate` is pure, `benchmark` needs PyTorch.)
 8. The run record (§8 of the spec) and a command-line entry point.
 9. Real backends, one at a time, each behind the same contract tests.

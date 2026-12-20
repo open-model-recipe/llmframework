@@ -79,7 +79,15 @@ _BASE = {
     "data": {"manifest": MANIFEST_ID, "licenses": ["Apache-2.0", "CC-BY-4.0"]},
     "budget": {"max_gpu_hours": 40, "max_train_tokens": 5.0e7},
     "abort": {"loss_spike_factor": 3.0, "on_nan": "rollback"},
-    "stages": [{"name": "sft", "kind": "sft", "method": "lora", "max_seq_len": 4096}],
+    "stages": [
+        {
+            "name": "sft",
+            "kind": "sft",
+            "method": "lora",
+            "max_seq_len": 4096,
+            "exit_gate": [{"metric": "eval_loss", "higher_is_better": False, "max_regression": 0.02}],
+        }
+    ],
 }
 
 _SCRATCH = {

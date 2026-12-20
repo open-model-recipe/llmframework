@@ -27,6 +27,23 @@ class StabilityPolicy:
     min_router_entropy: float | None = None
 
 
+@dataclass(frozen=True)
+class Budget:
+    """The hard limits of a run (S5). An estimate says what a run should cost; this is
+    what stops it when it costs more."""
+
+    max_gpu_hours: float | None = None
+    max_train_tokens: float | None = None
+
+    def check(self, *, gpu_hours: float, train_tokens: float) -> Action:
+        """ABORT once either limit is passed. A figure that is not a finite number also
+        aborts: an unknown spend cannot be shown to be within budget."""
+        for spent, limit in ((gpu_hours, self.max_gpu_hours), (train_tokens, self.max_train_tokens)):
+            if not math.isfinite(spent) or (limit is not None and spent > limit):
+                return Action.ABORT
+        return Action.CONTINUE
+
+
 def router_entropy(expert_load: Sequence[float]) -> float:
     """Entropy of the expert load as a fraction of its maximum: 1.0 is perfectly balanced,
     0.0 is one expert taking everything. Unusable input (negative, non-finite, all zero)

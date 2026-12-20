@@ -198,3 +198,15 @@ def test_budget_too_small_for_anything_is_an_error():
         recommend(LADDER, mode="base", dataset_tokens=5.0e10, hardware=GPU, max_gpu_hours=0.001,
                   seq_len=2048, batch_size=1)  # fmt: skip
     assert "insufficient_budget" in caught.value.codes
+
+
+def test_a_budget_that_only_covers_the_expected_cost_comes_with_a_warning():
+    """E18: 7B QLoRA on 5e7 tokens is about 12 GPU-hours expected, 20 at the upper bound."""
+    tight = recommend(LADDER, mode="base", dataset_tokens=5.0e7, hardware=GPU, max_gpu_hours=15,
+                      seq_len=2048, batch_size=1)  # fmt: skip
+    roomy = recommend(LADDER, mode="base", dataset_tokens=5.0e7, hardware=GPU, max_gpu_hours=200,
+                      seq_len=2048, batch_size=1)  # fmt: skip
+    assert tight.candidate.name == roomy.candidate.name == "large-7b"
+    assert tight.estimate.gpu_hours.expected <= 15 < tight.estimate.gpu_hours.high
+    assert any(reason.startswith("warning:") for reason in tight.reasons)
+    assert not any(reason.startswith("warning:") for reason in roomy.reasons)

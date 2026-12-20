@@ -1,7 +1,7 @@
 # Review of spec v0.1: ambiguities, missing invariants, failure modes
 
 Each item says what was unclear or missing and how v0.2 resolves it. **Open** means it still
-needs a decision (see `SPEC.md` §13). IDs in brackets are the invariants in `SPEC.md`.
+needed a decision (now settled: see `SPEC.md` §13). IDs in brackets are the invariants in `SPEC.md`.
 
 ## 1. `base` vs `scratch` preflight
 
@@ -70,7 +70,7 @@ needs a decision (see `SPEC.md` §13). IDs in brackets are the invariants in `SP
 ### Failure modes
 
 - **Hash checked once, data changed later**: verification at manifest creation only.
-  Mitigation: verify before each run, or hash while streaming (**open**, §13.4).
+  Mitigation: verify before each run, or hash while streaming (decided: both, see §13 no. 4).
 - **Unlisted files in a shard directory** picked up by a glob-based loader. The loader
   must read only what the manifest lists.
 - **Licence laundering through generation**: a teacher trained on restricted data emits

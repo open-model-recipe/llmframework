@@ -1,19 +1,24 @@
 """VRAM and GPU-hour estimation, and model-size recommendation.
 
-Spec: ``docs/SPEC.md`` §4 (invariants E1–E9).
+Spec: ``docs/SPEC.md`` §4 (invariants E1–E17).
 
-The constants below are the documented defaults. ``c_full = 6`` is the standard
-forward-plus-backward approximation; the LoRA figure and the MFU range are heuristics that
-the probe (measure a few real steps) is meant to replace.
+An estimate has one of two bases. **Analytic**: from the constants below. ``c_full = 6``
+is the standard forward-plus-backward approximation; the LoRA figure, the MFU range and
+the activation-memory constants are heuristics. **Calibrated**: a short benchmark
+(``llmframework.calibrate``) replaces those heuristics with measurements. Weights,
+gradients and optimizer state are arithmetic on either basis.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Mapping, Sequence
+from typing import TYPE_CHECKING, Mapping, Sequence
 
 from llmframework.errors import ResourceError
+
+if TYPE_CHECKING:
+    from llmframework.calibrate import Calibration
 
 GIB = 1024**3
 
@@ -51,12 +56,23 @@ FRAGMENTATION = Range(low=0.03, expected=0.07, high=0.10)
 # Share of linear speed-up kept when training on several devices.
 SCALING_EFFICIENCY = Range(low=0.80, expected=0.90, high=1.00)
 
+# --- Margins applied to a calibrated estimate, as (low, expected, high). Placeholders too,
+# --- but far smaller than the analytic ranges they replace.
+# Time a benchmark does not see (data loading, checkpoint writes, evaluation), as a share
+# of the measured step time:
+UNMEASURED_TIME = (0.0, 0.10, 0.30)
+# Error from the benchmarked copy not being the real architecture, as a share of the
+# measured activation memory:
+EXTRAPOLATION = (0.0, 0.05, 0.15)
+
 
 @dataclass(frozen=True)
 class Hardware:
     name: str
     vram_gib: float  # per device
-    peak_flops: float  # per device, at the training precision
+    # Per device, at the training precision. May be None when the estimate is calibrated:
+    # a benchmark measures the speed, so the device's rated peak is not needed.
+    peak_flops: float | None
     count: int = 1
 
 
@@ -84,17 +100,22 @@ class Estimate:
     breakdown: Mapping[str, float]  # GiB by component: weights, gradients, optimizer, activations, overhead
     assumptions: tuple[str, ...]
     suggestions: tuple[str, ...]  # non-empty when the verdict is "exceeds"
+    basis: str = "analytic"  # "analytic" (constants) | "calibrated" (a benchmark on this device)
 
 
-def _check(workload: Workload, hardware: Hardware, mfu: Range) -> None:
+def _check(workload: Workload, hardware: Hardware, mfu: Range, measured_speed: bool = False) -> None:
     if workload.method not in METHODS:
         raise ValueError(f"unknown method {workload.method!r}; expected one of {', '.join(METHODS)}")
     positive = {
         "params": workload.params, "train_tokens": workload.train_tokens, "seq_len": workload.seq_len,
         "batch_size": workload.batch_size, "d_model": workload.d_model, "n_layers": workload.n_layers,
-        "weight_bytes": workload.weight_bytes, "vram_gib": hardware.vram_gib,
-        "peak_flops": hardware.peak_flops, "count": hardware.count,
+        "weight_bytes": workload.weight_bytes, "vram_gib": hardware.vram_gib, "count": hardware.count,
     }  # fmt: skip
+    if hardware.peak_flops is None:
+        if not measured_speed:
+            raise ValueError("peak_flops is needed unless a calibration measured the training speed")
+    else:
+        positive["peak_flops"] = hardware.peak_flops
     bad = [name for name, value in positive.items() if not (math.isfinite(value) and value > 0)]
     if bad:
         raise ValueError(f"must be positive and finite: {', '.join(bad)}")
@@ -109,16 +130,39 @@ def trainable_params(workload: Workload) -> float:
     return workload.params if workload.method == "full" else workload.params * LORA_TRAINABLE_FRACTION
 
 
-def estimate(workload: Workload, hardware: Hardware, mfu: Range = MFU) -> Estimate:
-    """VRAM per device, GPU-hours and wall-clock time for one training workload (E1–E8)."""
-    _check(workload, hardware, mfu)
+def estimate(
+    workload: Workload,
+    hardware: Hardware,
+    mfu: Range = MFU,
+    *,
+    calibration: "Calibration | None" = None,
+) -> Estimate:
+    """VRAM per device, GPU-hours and wall-clock time for one training workload (E1–E8).
+
+    With a ``calibration`` (E10–E17), measured speed replaces ``peak_flops × MFU`` and
+    measured working memory replaces the activation and fragmentation constants. A
+    calibration made for another shape or device raises ``CalibrationError``.
+    """
+    if calibration is not None:
+        calibration.check(workload, hardware)  # E13
+    measured_speed = calibration is not None and calibration.has_throughput
+    measured_memory = calibration is not None and calibration.has_memory
+    _check(workload, hardware, mfu, measured_speed)
     method = workload.method
     trainable = trainable_params(workload)
     active = workload.active_params if workload.active_params is not None else workload.params
 
     # ---- compute (E1, E2): only the parameters a token passes through cost FLOPs
     flops = FLOPS_PER_PARAM_TOKEN[method] * active * workload.train_tokens
-    gpu_hours = Range(*(flops / (hardware.peak_flops * u) / 3600 for u in (mfu.high, mfu.expected, mfu.low)))
+    if measured_speed:  # E10: the benchmark is the best case; real runs also load data, checkpoint, evaluate
+        best = flops / calibration.flops_per_second(FLOPS_PER_PARAM_TOKEN[method]) / 3600
+        gpu_hours = Range(
+            best * (1 + UNMEASURED_TIME[0]),
+            best * (1 + UNMEASURED_TIME[1]),
+            best * (1 + UNMEASURED_TIME[2]) * (1 + calibration.timing_error),  # E12
+        )
+    else:
+        gpu_hours = Range(*(flops / (hardware.peak_flops * u) / 3600 for u in (mfu.high, mfu.expected, mfu.low)))
     if hardware.count == 1:
         wall_hours = gpu_hours
     else:
@@ -148,8 +192,17 @@ def estimate(workload: Workload, hardware: Hardware, mfu: Range = MFU) -> Estima
         return token_slab * workload.n_layers * per_layer
 
     def total(point: str) -> tuple[float, float, float]:
-        acts = activations(getattr(ACTIVATIONS_PER_LAYER, point))
-        overhead = getattr(RUNTIME_GIB, point) * GIB + getattr(FRAGMENTATION, point) * (certain + acts)
+        if measured_memory:  # E11: one layer's working memory, times the real depth
+            margin = EXTRAPOLATION[("low", "expected", "high").index(point)]
+            if point == "high":
+                margin += calibration.memory_error
+            acts = workload.n_layers * calibration.activation_bytes_per_layer * (1 + margin)
+            fixed = calibration.fixed_bytes
+            held = calibration.fragmentation * (certain + acts + fixed)
+            overhead = fixed + getattr(RUNTIME_GIB, point) * GIB + held
+        else:
+            acts = activations(getattr(ACTIVATIONS_PER_LAYER, point))
+            overhead = getattr(RUNTIME_GIB, point) * GIB + getattr(FRAGMENTATION, point) * (certain + acts)
         return acts, overhead, certain + acts + overhead
 
     acts, overhead, expected = total("expected")
@@ -163,7 +216,10 @@ def estimate(workload: Workload, hardware: Hardware, mfu: Range = MFU) -> Estima
     }
 
     # ---- verdict (E7)
-    if vram.high <= hardware.vram_gib:
+    ran_out = calibration is not None and calibration.exceeded_at is not None
+    if ran_out:  # E15: a shallower copy of this model already ran out of memory on this device
+        verdict, suggestions = "exceeds", _suggestions(workload)
+    elif vram.high <= hardware.vram_gib:
         verdict, suggestions = "fits", ()
     elif vram.expected <= hardware.vram_gib:
         verdict = "marginal"
@@ -171,26 +227,61 @@ def estimate(workload: Workload, hardware: Hardware, mfu: Range = MFU) -> Estima
     else:
         verdict, suggestions = "exceeds", _suggestions(workload)
 
+    if measured_speed:
+        depths = ", ".join(str(m.layers) for m in sorted(calibration.measurements, key=lambda m: m.layers))
+        speed = (
+            f"speed measured by a benchmark on {calibration.device}"
+            + (f" on {calibration.created}" if calibration.created else "")
+            + f": a copy of the model {depths} layers deep, {calibration.tokens_per_step} tokens per step, "
+            f"extrapolated to {workload.n_layers} layers (calibration {calibration.id[:12]})",
+            f"the benchmark is the best case: data loading, checkpoints and evaluation add an assumed "
+            f"{UNMEASURED_TIME[1]:.0%} (up to {UNMEASURED_TIME[2]:.0%}); timing varied by "
+            f"{calibration.timing_error:.0%}",
+        )
+    else:
+        speed = (
+            f"compute: {FLOPS_PER_PARAM_TOKEN[method]:g} FLOPs per active parameter per token for {method}"
+            + ("" if method == "full" else " (a heuristic, not yet calibrated)"),
+            f"MFU (share of peak FLOP/s achieved) between {mfu.low:g} and {mfu.high:g}, expected {mfu.expected:g}",
+            f"device peak of {hardware.peak_flops:.3g} FLOP/s as given for {hardware.name}; not verified",
+        )
+    if measured_memory:
+        working = (
+            f"activation memory measured by the benchmark: {calibration.activation_bytes_per_layer / GIB:.3g} GiB "
+            f"per layer and {calibration.fixed_bytes / GIB:.3g} GiB fixed, with {EXTRAPOLATION[1]:.0%} "
+            f"(up to {EXTRAPOLATION[2]:.0%}) added because the copy is not the real architecture",
+            f"overhead: {RUNTIME_GIB.expected:g} GiB runtime outside the framework's counters, plus measured "
+            f"fragmentation of {calibration.fragmentation:.0%}",
+        )
+    else:
+        working = (
+            f"activation memory is an uncalibrated placeholder: {ACTIVATIONS_PER_LAYER.low:g} to "
+            f"{ACTIVATIONS_PER_LAYER.high:g} tensors of batch × context × width per layer, at "
+            f"{ACTIVATION_BYTES:g} bytes" + (", with gradient checkpointing" if workload.grad_checkpointing else "")
+            + (" (the benchmark device does not report memory)" if calibration is not None else ""),
+            f"overhead: {RUNTIME_GIB.expected:g} GiB runtime plus {FRAGMENTATION.expected:.0%} fragmentation",
+        )
+    extra = tuple(calibration.notes) if calibration is not None else ()
+    if ran_out:
+        extra += (f"the benchmark ran out of memory at {calibration.exceeded_at} layers; the model has "
+                  f"{workload.n_layers}",)  # fmt: skip
+
     assumptions = (
-        f"compute: {FLOPS_PER_PARAM_TOKEN[method]:g} FLOPs per active parameter per token for {method}"
-        + ("" if method == "full" else " (a heuristic, not yet calibrated)"),
-        f"MFU (share of peak FLOP/s achieved) between {mfu.low:g} and {mfu.high:g}, expected {mfu.expected:g}",
-        f"device peak of {hardware.peak_flops:.3g} FLOP/s as given for {hardware.name}; not verified",
+        *speed,
         f"weights at {workload.weight_bytes:g} bytes per parameter"
         + (f", frozen weights quantised to {QUANTIZED_WEIGHT_BYTES:g} bytes" if method == "qlora" else ""),
         f"{trainable:.3g} trainable parameters at {trainable_bytes:g} bytes, AdamW with {OPTIMIZER_STATES} states"
         + ("" if workload.trainable_params is not None or method == "full"
            else f" (adapters assumed to be {LORA_TRAINABLE_FRACTION:.1%} of the model)"),
-        f"activation memory is an uncalibrated placeholder: {ACTIVATIONS_PER_LAYER.low:g} to "
-        f"{ACTIVATIONS_PER_LAYER.high:g} tensors of batch × context × width per layer, at "
-        f"{ACTIVATION_BYTES:g} bytes" + (", with gradient checkpointing" if workload.grad_checkpointing else ""),
-        f"overhead: {RUNTIME_GIB.expected:g} GiB runtime plus {FRAGMENTATION.expected:.0%} fragmentation",
+        *working,
+        *extra,
         "every device holds a full copy of the model (data parallel, no sharding)"
         + ("" if hardware.count == 1
            else f"; {hardware.count} devices keep {SCALING_EFFICIENCY.low:.0%} to "
                 f"{SCALING_EFFICIENCY.high:.0%} of linear speed-up"),
     )  # fmt: skip
-    return Estimate(vram, gpu_hours, wall_hours, verdict, breakdown, assumptions, suggestions)
+    basis = "calibrated" if (measured_speed or measured_memory or ran_out) else "analytic"  # E14
+    return Estimate(vram, gpu_hours, wall_hours, verdict, breakdown, assumptions, suggestions, basis)
 
 
 def _suggestions(workload: Workload) -> tuple[str, ...]:
@@ -240,6 +331,7 @@ def recommend(
     batch_size: int,
     epochs: float = 1.0,
     min_tokens_per_param: float = 20.0,
+    calibrations: "Sequence[Calibration]" = (),
 ) -> Recommendation:
     """The largest candidate that fits memory and budget (E9).
 
@@ -249,7 +341,8 @@ def recommend(
     ``scratch`` trains all weights and also needs ``min_tokens_per_param`` tokens of data
     per parameter. ``base`` tries ``full``, then ``lora``, then ``qlora`` for each
     candidate. Only a ``fits`` verdict qualifies, and the *expected* GPU-hours must be
-    within the budget.
+    within the budget. Each option uses the first of ``calibrations`` that applies to it,
+    and the analytic estimate otherwise (E17).
     """
     if mode not in ("base", "scratch"):
         raise ValueError(f"unknown mode {mode!r}")
@@ -287,7 +380,8 @@ def recommend(
                 params=candidate.params, train_tokens=train_tokens, seq_len=seq_len, batch_size=batch_size,
                 d_model=candidate.d_model, n_layers=candidate.n_layers, method=method,
             )  # fmt: skip
-            result = estimate(workload, hardware)
+            calibration = next((c for c in calibrations if not c.problems(workload, hardware)), None)  # E17
+            result = estimate(workload, hardware, calibration=calibration)
             label = f"{candidate.name} with {method}"
             if result.verdict != "fits":
                 if least_memory is None or result.vram_gib.high < least_memory[0]:
@@ -309,6 +403,11 @@ def recommend(
                 f"{hardware.vram_gib:g} GiB, and about {result.gpu_hours.expected:.3g} of {max_gpu_hours:g} GPU-hours "
                 f"(between {result.gpu_hours.low:.3g} and {result.gpu_hours.high:.3g})",
             ]
+            if result.gpu_hours.high > max_gpu_hours:  # E18
+                reasons.append(
+                    f"warning: the budget covers the expected cost but not the upper bound of "
+                    f"{result.gpu_hours.high:.3g} GPU-hours; the run stops when the budget is spent"
+                )
             if mode == "scratch":
                 reasons.append(
                     f"{dataset_tokens / candidate.params:.3g} tokens of data per parameter, at least the "

@@ -23,6 +23,9 @@ Repository = "https://github.com/open-model-recipe/llmframework"
 # All permissively licensed (BSD-3-Clause, MIT, BSD). Without them those files are
 # rejected as `extractor_unavailable`; every other format works.
 formats = ["pypdf>=5", "openpyxl>=3.1", "xlrd>=2.0"]
+# The calibration benchmark (llmframework.benchmark) trains a small model for a few steps.
+bench = ["torch>=2.2"]
+# The benchmark's own tests are skipped when torch is not installed.
 dev = ["pytest>=8", "pypdf>=5", "openpyxl>=3.1", "xlrd>=2.0"]
 
 [tool.setuptools.packages.find]
