@@ -64,6 +64,9 @@ UNMEASURED_TIME = (0.0, 0.10, 0.30)
 # Error from the benchmarked copy not being the real architecture, as a share of the
 # measured activation memory:
 EXTRAPOLATION = (0.0, 0.05, 0.15)
+# Memory the allocator holds beyond what tensors use, as a multiple of the most the
+# benchmark saw at any depth:
+ALLOCATOR_SLACK = (0.5, 1.0, 1.5)
 
 
 @dataclass(frozen=True)
@@ -87,6 +90,10 @@ class Workload:
     method: str = "full"  # "full" | "lora" | "qlora"
     trainable_params: float | None = None  # defaults to ``params`` for full training
     active_params: float | None = None  # per-token parameters for MoE; defaults to ``params``
+    # Parameters of an input embedding table that is not shared with the output layer:
+    # vocabulary × width. Looking a token up costs no compute, so they are held in memory
+    # but left out of the FLOP count. Leave at 0 when input and output embeddings are tied.
+    embedding_params: float = 0.0
     weight_bytes: float = 2.0  # bf16; qlora implies ~0.5 for frozen weights
     grad_checkpointing: bool = False
 
@@ -119,6 +126,9 @@ def _check(workload: Workload, hardware: Hardware, mfu: Range, measured_speed: b
     bad = [name for name, value in positive.items() if not (math.isfinite(value) and value > 0)]
     if bad:
         raise ValueError(f"must be positive and finite: {', '.join(bad)}")
+    computed = workload.active_params if workload.active_params is not None else workload.params
+    if not (math.isfinite(workload.embedding_params) and 0 <= workload.embedding_params < computed):
+        raise ValueError("embedding_params must be at least 0 and less than the parameters a token passes through")
     if not 0 < mfu.low <= mfu.expected <= mfu.high <= 1:
         raise ValueError("MFU must satisfy 0 < low <= expected <= high <= 1")
 
@@ -151,13 +161,17 @@ def estimate(
     method = workload.method
     trainable = trainable_params(workload)
     active = workload.active_params if workload.active_params is not None else workload.params
+    active -= workload.embedding_params  # E19: an embedding lookup is not a matrix product
 
     # ---- compute (E1, E2): only the parameters a token passes through cost FLOPs
     flops = FLOPS_PER_PARAM_TOKEN[method] * active * workload.train_tokens
     if measured_speed:  # E10: the benchmark is the best case; real runs also load data, checkpoint, evaluate
-        best = flops / calibration.flops_per_second(FLOPS_PER_PARAM_TOKEN[method]) / 3600
+        # E20: the output layer's cost is in the measured fixed time, so only the layers are scaled
+        body = active - calibration.head_params if active > calibration.head_params else active
+        steps = workload.train_tokens / calibration.tokens_per_step
+        best = steps * calibration.seconds_per_step(body) / 3600
         gpu_hours = Range(
-            best * (1 + UNMEASURED_TIME[0]),
+            best * (1 + UNMEASURED_TIME[0]) / (1 + calibration.timing_error),  # E12: noise cuts both ways
             best * (1 + UNMEASURED_TIME[1]),
             best * (1 + UNMEASURED_TIME[2]) * (1 + calibration.timing_error),  # E12
         )
@@ -198,7 +212,7 @@ def estimate(
                 margin += calibration.memory_error
             acts = workload.n_layers * calibration.activation_bytes_per_layer * (1 + margin)
             fixed = calibration.fixed_bytes
-            held = calibration.fragmentation * (certain + acts + fixed)
+            held = calibration.held_bytes * ALLOCATOR_SLACK[("low", "expected", "high").index(point)]
             overhead = fixed + getattr(RUNTIME_GIB, point) * GIB + held
         else:
             acts = activations(getattr(ACTIVATIONS_PER_LAYER, point))
@@ -234,6 +248,8 @@ def estimate(
             + (f" on {calibration.created}" if calibration.created else "")
             + f": a copy of the model {depths} layers deep, {calibration.tokens_per_step} tokens per step, "
             f"extrapolated to {workload.n_layers} layers (calibration {calibration.id[:12]})",
+            f"each step also takes a measured {calibration.fixed_seconds_per_step:.3g} s that does not depend on "
+            f"depth (output layer, loss), valid for a vocabulary of {calibration.shape.vocab_size}",
             f"the benchmark is the best case: data loading, checkpoints and evaluation add an assumed "
             f"{UNMEASURED_TIME[1]:.0%} (up to {UNMEASURED_TIME[2]:.0%}); timing varied by "
             f"{calibration.timing_error:.0%}",
@@ -250,8 +266,9 @@ def estimate(
             f"activation memory measured by the benchmark: {calibration.activation_bytes_per_layer / GIB:.3g} GiB "
             f"per layer and {calibration.fixed_bytes / GIB:.3g} GiB fixed, with {EXTRAPOLATION[1]:.0%} "
             f"(up to {EXTRAPOLATION[2]:.0%}) added because the copy is not the real architecture",
-            f"overhead: {RUNTIME_GIB.expected:g} GiB runtime outside the framework's counters, plus measured "
-            f"fragmentation of {calibration.fragmentation:.0%}",
+            f"overhead: {RUNTIME_GIB.expected:g} GiB runtime outside the framework's counters (assumed, not "
+            f"measured), plus the {calibration.held_bytes / GIB:.3g} GiB the allocator held beyond what tensors "
+            f"used in the benchmark",
         )
     else:
         working = (

@@ -164,6 +164,7 @@ def test_the_record_and_rendered_config_say_exactly_what_ran(world, pretrained):
     assert config["model"]["config"]["hidden_size"] == 32 and config["model"]["config"]["num_hidden_layers"] == 2
     assert (config["method"], config["learning_rate"], config["warmup_steps"], config["decay"]) == ("full", 1.0e-2, 2, "cosine")
     assert config["chat_format"] == "plain" and config["seed"] == 7
+    assert config["hub_kernels"] is False
 
 
 def test_the_same_recipe_gives_the_same_run(world, pretrained):
@@ -398,6 +399,33 @@ def test_conversations_use_the_tokenizers_chat_template_when_it_has_one(world, t
     ids = templated.ids(record)
     assert ids.count(1) == 2 and ids.count(2) == 2, "one <s> … </s> pair per message, none added on top"
     assert ids != plain.ids(record)
+
+
+def test_a_loaded_model_runs_only_the_code_that_is_installed(base):
+    """B11: transformers would otherwise fetch compiled kernels from the Hub on a GPU."""
+    import os
+
+    import transformers
+
+    from llmframework.backends import reference
+
+    assert os.environ["USE_HUB_KERNELS"] == "NO"
+    assert reference._load(transformers, base.path).use_kernels is False
+
+
+def test_a_gpu_that_cannot_be_used_stops_the_run_with_the_reason(world, monkeypatch):
+    """B10: asked for by name, an unusable device is an error; `auto` falls back to the CPU."""
+    import torch
+
+    from llmframework.backends import reference
+
+    monkeypatch.setattr(reference, "device_problem", lambda torch, device: "this card is too old for this build")
+    backend = ReferenceBackend(tokenizer=world.tokenizer_file, device="cuda")
+    with pytest.raises(PreflightError, match="too old") as caught:
+        scratch_run(world, "unusable-gpu", backend=backend)
+    assert set(caught.value.codes) == {"device_unusable"}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert ReferenceBackend(tokenizer=world.tokenizer_file)._torch_device(torch).type == "cpu"
 
 
 def test_the_learning_rate_is_a_pure_function_of_the_step():

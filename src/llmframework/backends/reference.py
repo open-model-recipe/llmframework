@@ -20,6 +20,7 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import math
+import os
 import re
 import shutil
 import time
@@ -35,6 +36,7 @@ from llmframework.backends.base import (
     stage_method,
     tree_sha256,
 )
+from llmframework.devices import device_problem
 from llmframework.errors import PreflightError
 from llmframework.licenses import canonical_license
 from llmframework.manifest import canonical_json, sha256_bytes, sha256_file
@@ -135,6 +137,7 @@ def learning_rate(step: int, total_steps: int, *, peak: float, warmup: int, deca
 
 def _libraries():
     """torch, transformers and peft, or a ``PreflightError`` saying what to install."""
+    os.environ["USE_HUB_KERNELS"] = "NO"  # see ``_load``: no code is fetched at run time
     try:
         import peft
         import torch
@@ -148,6 +151,16 @@ def _libraries():
     transformers.utils.logging.set_verbosity_error()
     transformers.utils.logging.disable_progress_bar()
     return torch, transformers, peft
+
+
+def _load(transformers, path: str | Path):
+    """Load a model from a directory, running only the code that is installed here.
+
+    By default ``transformers`` swaps some layers of a loaded model for compiled
+    "kernels" that it fetches from the Hugging Face Hub when the model runs on a GPU.
+    That is a download nobody asked for, of code no recipe pins, so it is switched off.
+    """
+    return transformers.AutoModelForCausalLM.from_pretrained(str(path), use_kernels=False)
 
 
 class _Encoder:
@@ -347,6 +360,7 @@ class ReferenceBackend:
             "chat_format": _Encoder(file).chat_format,
             "optimizer": "AdamW",
             "precision": "float32",
+            "hub_kernels": False,
             **settings,
         }
         out_dir = Path(out_dir)
@@ -358,8 +372,14 @@ class ReferenceBackend:
     # ------------------------------------------------------------------ models
 
     def _torch_device(self, torch):
+        """The device to train on. A GPU that is asked for and cannot be used is an error
+        that says what to change (``device_unusable``); ``auto`` falls back to the CPU."""
         if self._device == "auto":
-            return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            usable = torch.cuda.is_available() and device_problem(torch, "cuda") is None
+            return torch.device("cuda" if usable else "cpu")
+        problem = device_problem(torch, self._device)
+        if problem is not None:
+            raise PreflightError(problem, codes=["device_unusable"])
         return torch.device(self._device)
 
     def _start_dir(self, recipe: Recipe, origin: Path | None) -> Path | None:
@@ -377,13 +397,13 @@ class ReferenceBackend:
         torch, transformers, peft = _libraries()
         lora = settings["method"] == "lora"
         if checkpoint is not None and not lora:
-            return transformers.AutoModelForCausalLM.from_pretrained(str(checkpoint))
+            return _load(transformers, str(checkpoint))
         start_dir = self._start_dir(recipe, origin)
         if start_dir is None:
             torch.manual_seed(settings["seed"])  # the initial weights are part of the recipe (P10)
             model = transformers.LlamaForCausalLM(transformers.LlamaConfig(**settings["model"]["config"]))
         else:
-            model = transformers.AutoModelForCausalLM.from_pretrained(str(start_dir))
+            model = _load(transformers, str(start_dir))
         if not lora or (checkpoint is None and not trainable):
             return model
         if checkpoint is not None:
@@ -546,7 +566,7 @@ class ReferenceBackend:
         out_dir.mkdir(parents=True, exist_ok=True)
         if meta["method"] == "lora":
             _, transformers, peft = _libraries()
-            base = transformers.AutoModelForCausalLM.from_pretrained(meta["base"]["path"])
+            base = _load(transformers, meta["base"]["path"])
             peft.PeftModel.from_pretrained(base, str(checkpoint)).merge_and_unload().save_pretrained(str(out_dir))
         else:
             for file in checkpoint.iterdir():

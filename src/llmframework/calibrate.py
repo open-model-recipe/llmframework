@@ -168,6 +168,28 @@ class Calibration:
         return self._time_fit[0]
 
     @property
+    def fixed_seconds_per_step(self) -> float:
+        """Seconds of a step that do not depend on depth: the embeddings, the output layer,
+        the loss and the optimizer's own overhead. Noise can put the fitted value below
+        zero on a small or busy machine; it is then taken as zero."""
+        return max(0.0, self._time_fit[1])
+
+    @property
+    def layer_params(self) -> float:
+        """Parameters in one layer of the benchmarked copy."""
+        return sorted(self.measurements, key=lambda m: m.layers)[-1].layer_params
+
+    @property
+    def head_params(self) -> float:
+        """Parameters of the copy's output layer, whose cost is inside the fixed time."""
+        return float(self.shape.vocab_size * self.shape.d_model)
+
+    def seconds_per_step(self, body_params: float) -> float:
+        """Best-case seconds for one training step of a model whose layers hold
+        ``body_params`` parameters in total (E20)."""
+        return self.fixed_seconds_per_step + self.seconds_per_layer_step * body_params / self.layer_params
+
+    @property
     def tokens_per_step(self) -> int:
         return self.shape.batch_size * self.shape.seq_len
 
@@ -218,10 +240,15 @@ class Calibration:
         return self._memory_fit[2]
 
     @property
-    def fragmentation(self) -> float:
-        """How much more the allocator held than tensors used, as a share (0.1 = 10% more)."""
-        ratios = [m.reserved_bytes / m.peak_bytes for m in self.measurements if m.reserved_bytes and m.peak_bytes]
-        return max(0.0, max(ratios) - 1.0) if ratios else 0.0
+    def held_bytes(self) -> float:
+        """The most the allocator held beyond what tensors used, at any benchmarked depth.
+
+        This is an amount, not a share: measured on a GPU, it stays about the same from 2
+        layers to 24, because it follows the size of the largest tensors (set by width,
+        context and batch size, which the benchmark shares with the real model), not the
+        number of layers."""
+        gaps = [m.reserved_bytes - m.peak_bytes for m in self.measurements if m.reserved_bytes and m.peak_bytes]
+        return max(0.0, max(gaps)) if gaps else 0.0
 
     # ------------------------------------------------------------------------ matching
 

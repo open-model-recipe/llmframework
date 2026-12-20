@@ -50,6 +50,7 @@ src/llmframework/
   licenses.py        SPDX licence identifiers and their canonical spelling
   calibrate.py       Calibration: a benchmark's measurements and the arithmetic on them (pure)
   benchmark.py       runs the calibration benchmark; the only module that needs PyTorch
+  devices.py         whether PyTorch can actually run on a GPU, and what to change if not (pure)
   run.py             run_stage(), run_recipe(): drive a backend; preflight, guardrails, rollback, budget, gate
   record.py          RunRecord: the append-only, hash-chained run record
   dataloader.py      DeterministicLoader: batch(step) is a pure function; resume
@@ -77,7 +78,8 @@ tests/
   test_estimate.py            E1–E9
   test_ingest.py              I1–I8
   test_ingest_formats.py      I9–I12
-  test_calibrate.py           E10–E17, with synthetic measurements
+  test_calibrate.py           E10–E17 and E20, with synthetic measurements
+  test_devices.py             B10, with a stand-in for PyTorch
   test_census.py              T1–T4
   test_licenses.py            M7
   test_benchmark.py           the benchmark itself (skipped without PyTorch)

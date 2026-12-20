@@ -1,11 +1,28 @@
 # llmframework — specification
 
-**Version 0.6.** Everything described here is implemented and tested unless it says
+**Version 0.7.** Everything described here is implemented and tested unless it says
 otherwise. Not implemented: backends other than the reference backend (§12), transforms,
 data that differs from stage to stage, and a command-line entry point.
 
 Words in capitals (MUST, MUST NOT, SHOULD) are requirements. Every requirement that a
 machine can check has an ID such as `M3`; the test that enforces it cites the same ID.
+
+## What changed from v0.6
+
+The benchmark and the reference backend were run on a GPU for the first time (§4.5,
+"Checked on a GPU"). What that showed:
+
+1. **Embeddings cost no compute** (`E19`). An input embedding table was being charged
+   FLOPs like any other parameters.
+2. **Time that does not depend on depth is measured, not scaled** (`E20`). The output
+   layer and the loss were being charged as if they were extra layers.
+3. **Allocator overhead is an amount, not a share** (`E11`). It was applied as a
+   percentage of the whole model and over-stated memory by up to half.
+4. **Timing noise widens the range both ways** (`E12`), not only upwards.
+5. **An unusable GPU is refused with the reason** (`B10`): a driver older than the PyTorch
+   build, or a card the build has no code for.
+6. **No code is fetched at run time** (`B11`): `transformers` would otherwise download
+   compiled kernels from the Hugging Face Hub when a loaded model runs on a GPU.
 
 ## What changed from v0.5
 
@@ -168,7 +185,8 @@ wall-hours = GPU-hours / (device_count × scaling_efficiency)
 ```
 
 `N_active` is the parameters used per token (for MoE: shared weights plus the selected
-experts, not all experts). `c_full = 6` (forward 2, backward 4: the standard approximation).
+experts, not all experts), less any input embedding table that is not shared with the
+output layer. `c_full = 6` (forward 2, backward 4: the standard approximation).
 `c_lora = 4` is a **heuristic** pending calibration. MFU (the fraction of peak FLOP/s
 actually achieved) defaults to the range 0.20 / 0.35 / 0.50.
 
@@ -176,6 +194,9 @@ actually achieved) defaults to the range 0.20 / 0.35 / 0.50.
 - `E2` GPU-hours scale linearly with tokens and do not depend on device count; wall-clock
   time does.
 - `E3` Every estimate is a range with `low ≤ expected ≤ high`.
+- `E19` An input embedding table that is not shared with the output layer
+  (`embedding_params`: vocabulary × width) is held in memory but costs no compute: looking
+  a token up is not a matrix product. For a narrow model it can be most of the parameters.
 
 ### 4.3 Memory (per device)
 
@@ -184,7 +205,7 @@ weights     = N_total     × bytes_per_weight      (fp32 4, bf16 2, 4-bit ≈ 0.
 gradients   = N_trainable × bytes_per_gradient
 optimizer   = N_trainable × optimizer_state_bytes  (AdamW: two states)
 activations = batch × seq_len × d_model × layers × k_act × bytes   (÷ layers-ish with checkpointing)
-overhead    = runtime context + fragmentation margin
+overhead    = runtime context + memory the allocator holds beyond what tensors use
 ```
 
 - `E4` Full fine-tuning is never estimated below weights + gradients + optimizer state.
@@ -238,10 +259,16 @@ needs a training library (`pip install llmframework[bench]`).
   FLOP/s and the MFU range play no part, and the rated figure may be omitted. The
   constant used to count FLOPs cancels, so the LoRA heuristic no longer matters.
 - `E11` With a calibration that measured memory, activation memory is one layer's measured
-  working memory times the real depth, and fragmentation is as measured. Weights,
-  gradients and optimizer state remain arithmetic (`E4` still holds).
+  working memory times the real depth. Memory the allocator holds beyond what tensors use
+  is the largest amount seen at any benchmarked depth, taken as an amount and not as a
+  share: it follows the size of the largest tensors, which the copy shares with the real
+  model, not the depth. Weights, gradients and optimizer state remain arithmetic (`E4`
+  still holds).
+- `E20` Step time is the measured time that does not depend on depth (embeddings, output
+  layer, loss) plus one layer's measured time for each layer's worth of parameters. The
+  fixed part holds for the vocabulary size that was benchmarked.
 - `E12` A calibrated estimate is still a range. It is never narrower than the timing noise
-  and the miss of the straight-line fit, and it adds stated margins for what a benchmark
+  and the miss of the straight-line fit, in either direction, and it adds stated margins for what a benchmark
   cannot see (data loading, checkpoints, evaluation) and for the copy not being the real
   architecture. Measurements that do not grow with depth are rejected, not extrapolated.
 - `E13` A calibration applies only to the device it ran on and to a workload with the same
@@ -258,6 +285,14 @@ needs a training library (`pip install llmframework[bench]`).
 
 Timing uses the fastest measured step at each depth, because interference only ever slows
 a step down; the gap between the fastest and the typical step is the noise in `E12`.
+
+**Checked on a GPU.** `scripts/gpu_check.py` benchmarks copies 2, 4 and 6 layers deep,
+estimates a 24-layer model from them, then measures the 24-layer model. On the one device
+tried so far (GTX 1080 Ti, 11 GiB; width 1024, context 512, batch 4; full training, LoRA,
+and LoRA with gradient checkpointing), the best-case step time was within 1% of the
+measurement and the expected memory within 5%, with every measurement inside the estimated
+range. Those figures come from applying the rules above to that run's measurements. One
+device and one model shape is evidence, not a guarantee: the margins in `E12` stay.
 
 Limits: the copy is a generic transformer, not the real architecture. QLoRA is benchmarked
 as LoRA, so the cost of 4-bit weights is not in the measured speed. A CPU run measures
@@ -524,6 +559,12 @@ for every backend:
   promoted is refused. The recipe stops at the first stage that is not promoted. Because
   the hand-over is a portable checkpoint, each stage may use a different backend.
 
+- `B10` A GPU that is present but cannot run the installed PyTorch is refused before any
+  work, with the reason and what to change (code `device_unusable`): a driver older than
+  the CUDA version PyTorch was built for, a PyTorch build with no code for the card's
+  generation, or a device that fails a trivial operation. A backend left to choose its own
+  device uses the CPU instead.
+
 Stage `params` is free-form (`P17`), but four entries belong to the run loop, not the
 backend: `batch_size` (default 8), `epochs` (default 1), `max_steps` (overrides `epochs`)
 and `checkpoint_every` (default 100 steps).
@@ -552,6 +593,9 @@ pipeline on a tiny model in CI and to be the simplest correct example of the con
   the model card's front matter; none means `UNKNOWN`, which no allow-list accepts (`P7`).
 - Nothing is downloaded unless the backend is created with `hub=True`. Then a checkpoint
   that is not local is fetched from the Hugging Face Hub at the pinned commit.
+- `B11` Only installed code runs. `transformers` can replace layers of a loaded model with
+  compiled kernels fetched from the Hub at run time; the backend switches that off, and
+  the rendered configuration says so (`hub_kernels: false`).
 - Text records are encoded with the tokenizer's own special-token rules. Conversations use
   the tokenizer's chat template when it has one, and plain `role: content` lines
   otherwise; the rendered configuration says which.

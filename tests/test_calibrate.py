@@ -56,16 +56,26 @@ def calibration(workload=SMALL, depths=(2, 4, 6), device=GPU.name, **options) ->
     )
 
 
+HEAD_PARAMS = 32000 * SMALL.d_model  # the benchmarked copy's output layer: its cost is in FIXED_SECONDS
+SPREAD = 0.02  # timing noise of the synthetic benchmark unless a test says otherwise
+
+
 def best_case_hours(workload: Workload) -> float:
-    """Hours if every step ran exactly as fast as the benchmark's."""
-    seconds_per_token = SECONDS_PER_LAYER / (workload.batch_size * workload.seq_len)
-    return workload.params / LAYER_PARAMS * seconds_per_token * workload.train_tokens / 3600
+    """Hours if every step ran exactly as fast as the benchmark's (E20)."""
+    steps = workload.train_tokens / (workload.batch_size * workload.seq_len)
+    layers_worth = (workload.params - HEAD_PARAMS) / LAYER_PARAMS
+    return steps * (FIXED_SECONDS + layers_worth * SECONDS_PER_LAYER) / 3600
+
+
+def lowest_hours(workload: Workload) -> float:
+    """The low end of the range: the best case, less the benchmark's timing noise (E12)."""
+    return best_case_hours(workload) / (1 + SPREAD)
 
 
 def test_measured_speed_replaces_the_rated_peak_and_the_mfu_guess():
     """E10: the device's rated FLOP/s and the MFU range play no part in a calibrated estimate."""
     hours = estimate(SMALL, GPU, calibration=calibration()).gpu_hours
-    assert hours.low == pytest.approx(best_case_hours(SMALL))
+    assert hours.low == pytest.approx(lowest_hours(SMALL))
     assert hours.expected == pytest.approx(best_case_hours(SMALL) * 1.10)
     unrated = estimate(SMALL, UNRATED, calibration=calibration()).gpu_hours
     slow_guess = estimate(SMALL, GPU, estimator.Range(0.01, 0.02, 0.03), calibration=calibration()).gpu_hours
@@ -100,6 +110,38 @@ def test_measured_memory_replaces_the_activation_placeholder():
     assert result.vram_gib.low >= certain
 
 
+def test_time_that_does_not_depend_on_depth_is_counted_once_not_per_layer():
+    """E20: the output layer and the loss are in the measured fixed time, not scaled as layers."""
+    hours = estimate(SMALL, GPU, calibration=calibration(spread=0.0)).gpu_hours
+    steps = SMALL.train_tokens / (SMALL.batch_size * SMALL.seq_len)
+    as_layers_only = steps * SECONDS_PER_LAYER * SMALL.params / LAYER_PARAMS / 3600
+    assert hours.low == pytest.approx(best_case_hours(SMALL))
+    assert hours.low < as_layers_only, "charging the output layer as if it were layers over-estimates"
+
+
+def test_a_small_model_is_not_charged_for_its_vocabulary_as_if_it_were_depth():
+    """E19, E20: with a narrow model most parameters are embeddings; time still follows depth."""
+    table = 32000 * 128
+    tiny = Workload(params=2 * table + 4 * 2.0e5, embedding_params=table, train_tokens=1.0e6, seq_len=64,
+                    batch_size=8, d_model=128, n_layers=4)  # fmt: skip
+    record = Calibration(
+        device=GPU.name, software={"torch": "2.16.0"}, shape=shape_of(tiny),
+        measurements=tuple(Measurement(layers, 0.050 + layers * 0.002, 0.0, 12, 2.0e5) for layers in (2, 4)),
+    )  # fmt: skip
+    steps = tiny.train_tokens / (tiny.batch_size * tiny.seq_len)
+    assert estimate(tiny, GPU, calibration=record).gpu_hours.low == pytest.approx(steps * (0.050 + 4 * 0.002) / 3600)
+
+
+def test_memory_the_allocator_holds_is_an_amount_not_a_share_of_the_model():
+    """E11: measured on a GPU, it stayed the same from 2 layers to 24."""
+    held = max(measured(depth).reserved_bytes - measured(depth).peak_bytes for depth in (2, 4, 6))
+    shallow = estimate(SMALL, GPU, calibration=calibration())
+    deep = estimate(dataclasses.replace(SMALL, n_layers=96, params=7.0e8), GPU, calibration=calibration())
+    assert calibration().held_bytes == pytest.approx(held)
+    assert deep.breakdown["overhead"] == pytest.approx(shallow.breakdown["overhead"])
+    assert shallow.breakdown["overhead"] == pytest.approx((FIXED_BYTES + held) / GIB + estimator.RUNTIME_GIB.expected)
+
+
 def test_a_calibrated_estimate_is_still_a_range_and_no_narrower_than_the_noise():
     """E12: a noisy benchmark gives a wider answer, never false precision."""
     steady = estimate(SMALL, GPU, calibration=calibration(spread=0.02))
@@ -109,7 +151,8 @@ def test_a_calibrated_estimate_is_still_a_range_and_no_narrower_than_the_noise()
             assert 0 < quantity.low <= quantity.expected <= quantity.high
     assert noisy.gpu_hours.high / noisy.gpu_hours.low >= 1.40
     assert noisy.gpu_hours.high > steady.gpu_hours.high
-    assert noisy.gpu_hours.low == steady.gpu_hours.low
+    assert noisy.gpu_hours.low < steady.gpu_hours.low, "noise cuts both ways: the benchmark may have been slow"
+    assert noisy.gpu_hours.expected == steady.gpu_hours.expected
 
 
 def test_measurements_off_the_straight_line_widen_the_range():
@@ -153,7 +196,7 @@ def test_depth_and_data_size_may_differ_from_the_benchmark():
     """E13: depth is what the benchmark extrapolates, and tokens only scale the total."""
     deeper = dataclasses.replace(SMALL, n_layers=48, params=4.0e8, train_tokens=5.0e9)
     result = estimate(deeper, GPU, calibration=calibration())
-    assert result.gpu_hours.low == pytest.approx(best_case_hours(deeper))
+    assert result.gpu_hours.low == pytest.approx(lowest_hours(deeper))
     assert result.breakdown["activations"] == pytest.approx(48 * BYTES_PER_LAYER * 1.05 / GIB)
 
 
@@ -229,7 +272,7 @@ def test_a_cpu_benchmark_calibrates_speed_and_leaves_memory_analytic():
     analytic = estimate(SMALL, GPU)
     assert result.basis == "calibrated"
     assert result.vram_gib == analytic.vram_gib
-    assert result.gpu_hours.low == pytest.approx(best_case_hours(SMALL))
+    assert result.gpu_hours.low == pytest.approx(lowest_hours(SMALL))
     assert "does not report memory" in " ".join(result.assumptions)
 
 

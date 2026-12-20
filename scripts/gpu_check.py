@@ -14,6 +14,10 @@ Two things are checked:
 
 Nothing is downloaded and nothing is kept: all work happens in a temporary directory.
 The report holds device and library names, sizes and timings; no paths, user or host names.
+
+If PyTorch cannot be loaded or cannot use the GPU, the script says why and what to change
+instead of running. The README's "Checking a GPU" section covers the same cases, including
+how to run this in a container when Windows blocks PyTorch.
 """
 
 from __future__ import annotations
@@ -54,7 +58,7 @@ def check_calibration(case: dict, sizes: dict, device: str) -> dict:
     import torch
 
     from llmframework import benchmark
-    from llmframework.estimate import Workload, estimate
+    from llmframework.estimate import RUNTIME_GIB, Workload, estimate
 
     depth = sizes["depth"]
     workload = Workload(
@@ -82,12 +86,11 @@ def check_calibration(case: dict, sizes: dict, device: str) -> dict:
 
     layers = [m.layers for m in shallow.measurements]
     line = statistics.linear_regression(layers, [m.seconds_per_step for m in shallow.measurements])
-    by_slope = shallow.seconds_per_layer_step * depth  # what the estimator uses: cost in proportion to depth
     by_line = line.intercept + line.slope * depth
     report["seconds_per_step"] = {
         "measured": deep.seconds_per_step,
-        "estimator": by_slope,
-        "estimator_error": _relative(by_slope, deep.seconds_per_step),
+        "per_layer": shallow.seconds_per_layer_step,
+        "fixed": shallow.fixed_seconds_per_step,
         "straight_line": by_line,
         "straight_line_error": _relative(by_line, deep.seconds_per_step),
     }
@@ -103,6 +106,7 @@ def check_calibration(case: dict, sizes: dict, device: str) -> dict:
         workload,
         params=float(total_1 + (depth - 1) * (total_2 - total_1)),
         trainable_params=float(trainable_1 + (depth - 1) * (trainable_2 - trainable_1)),
+        embedding_params=float(shape.vocab_size * shape.d_model),  # the copy's input table is not tied to its output
         train_tokens=float(shallow.tokens_per_step * 3600),  # 3600 steps: GPU-hours then read as seconds per step
     )
     result = estimate(described, hardware, calibration=shallow)
@@ -113,22 +117,29 @@ def check_calibration(case: dict, sizes: dict, device: str) -> dict:
         "verdict": result.verdict,
         "seconds_per_step_low_expected_high": time_range,
         "seconds_per_step_measured": deep.seconds_per_step,
-        "seconds_error_of_expected": _relative(time_range[1], deep.seconds_per_step),
+        # The measurement is itself a benchmark, with no data loading or checkpoints, so it
+        # should match the estimator's best case, which is its low end before the noise margin.
+        "seconds_error_of_best_case": _relative(time_range[0] * (1 + shallow.timing_error), deep.seconds_per_step),
         "seconds_within_range": time_range[0] <= deep.seconds_per_step <= time_range[2],
         "vram_gib_low_expected_high": memory_range,
         "breakdown_gib": dict(result.breakdown),
     }
     if deep.reserved_bytes is not None:
+        # PyTorch cannot see the memory the GPU runtime itself uses, so the estimate's
+        # allowance for it is taken off before comparing with what PyTorch reserved.
+        runtime = (RUNTIME_GIB.low, RUNTIME_GIB.expected, RUNTIME_GIB.high)
+        visible = [total - allowance for total, allowance in zip(memory_range, runtime)]
         measured = deep.reserved_bytes / GIB
         report["estimate"].update(
+            vram_gib_without_runtime_allowance=visible,
             vram_gib_measured=measured,
-            vram_error_of_expected=_relative(memory_range[1], measured),
-            vram_within_range=memory_range[0] <= measured <= memory_range[2],
+            vram_error_of_expected=_relative(visible[1], measured),
+            vram_within_range=visible[0] <= measured <= visible[2],
         )
     if shallow.has_memory and deep.peak_bytes is not None:
         working = shallow.fixed_bytes + depth * shallow.activation_bytes_per_layer
         peak = deep.static_bytes + working  # parameters, gradients and optimizer states are arithmetic
-        reserved = peak * (1 + shallow.fragmentation)
+        reserved = peak + shallow.held_bytes
         report["memory_gib"] = {
             "measured_peak": deep.peak_bytes / GIB,
             "predicted_peak": peak / GIB,
@@ -139,7 +150,8 @@ def check_calibration(case: dict, sizes: dict, device: str) -> dict:
             "static": deep.static_bytes / GIB,
             "working_per_layer": shallow.activation_bytes_per_layer / GIB,
             "working_fixed": shallow.fixed_bytes / GIB,
-            "fragmentation": shallow.fragmentation,
+            "held_by_allocator": shallow.held_bytes / GIB,
+            "held_by_allocator_at_full_depth": (deep.reserved_bytes - deep.peak_bytes) / GIB,
             "fit_error": shallow.memory_error,
         }
     return report
@@ -289,13 +301,31 @@ def main() -> int:
 
     try:
         import torch
+    except ModuleNotFoundError:
+        print("PyTorch is not installed in this Python.")
+        print('Install a CUDA build first (https://pytorch.org/get-started/locally/), then:')
+        print('    python -m pip install -e ".[dev,reference]"')
+        return 2
+    except (ImportError, OSError) as error:  # installed, but its compiled library would not load
+        print(f"PyTorch is installed but could not be loaded: {type(error).__name__}: {error}\n")
+        if "application control" in str(error).lower():
+            print("Windows blocked PyTorch's library. This is Smart App Control or an organisation's policy,")
+            print("and it applies to administrators too. Run the check in a Linux container or WSL2 instead:")
+            print('see "Checking a GPU" in the README.')
+        else:
+            print("A broken or mismatched install is the usual cause. Try a fresh virtual environment in a")
+            print('short path (see "Checking a GPU" in the README).')
+        return 2
+    try:
+        from llmframework.devices import device_problem
     except ImportError:
-        print('PyTorch is not installed. Install it, then: python -m pip install -e ".[dev,reference]"')
+        print('llmframework is not installed in this Python: python -m pip install -e ".[dev,reference]"')
         return 2
     on_cpu = args.device == "cpu"
-    if not on_cpu and not torch.cuda.is_available():
-        print(f"PyTorch {torch.__version__} cannot see a CUDA GPU on this machine.")
-        print("Install a CUDA build of PyTorch (see pytorch.org), or pass --device cpu for a dry run.")
+    problem = None if on_cpu else device_problem(torch, args.device)
+    if problem is not None:
+        print(f"The GPU cannot be used as things are:\n\n  {problem}\n")
+        print("Or pass --device cpu for a dry run without a GPU (no memory figures).")
         return 2
 
     small = args.quick or on_cpu

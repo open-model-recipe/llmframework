@@ -45,6 +45,21 @@ def test_moe_compute_counts_active_parameters_but_memory_holds_them_all():
     assert sparse.breakdown["weights"] == pytest.approx(dense.breakdown["weights"])
 
 
+def test_an_embedding_table_is_held_in_memory_but_costs_no_compute():
+    """E19: looking a token up is not a matrix product."""
+    table = 32000 * SMALL.d_model
+    plain, untied = estimate(SMALL, GPU), estimate(variant(SMALL, embedding_params=table), GPU)
+    assert untied.gpu_hours.expected == pytest.approx(plain.gpu_hours.expected * (SMALL.params - table) / SMALL.params)
+    assert untied.vram_gib == plain.vram_gib
+
+
+@pytest.mark.parametrize("embedding_params", [-1.0, SMALL.params, float("nan")])
+def test_an_embedding_table_cannot_be_the_whole_model(embedding_params):
+    """E19"""
+    with pytest.raises(ValueError, match="embedding_params"):
+        estimate(variant(SMALL, embedding_params=embedding_params), GPU)
+
+
 def test_gpu_hours_scale_with_tokens_and_not_with_device_count():
     """E2: four GPUs finish sooner but burn the same GPU-hours."""
     one = estimate(SMALL, GPU)

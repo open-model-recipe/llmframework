@@ -123,7 +123,39 @@ python scripts/gpu_check.py
 
 It measures shallow copies of a model, extrapolates to the full depth, then measures the
 full depth to see how close the extrapolation was; and it trains, repeats and resumes a
-small model on the GPU. It downloads nothing and prints a JSON report.
+small model on the GPU. It downloads nothing and prints a JSON report. When PyTorch cannot
+be loaded or cannot use the GPU, it says why and stops.
+
+#### If it does not run
+
+| What you see | Cause | What to do |
+|---|---|---|
+| `pip` fails with a path-length `OSError` (Windows) | The Microsoft Store Python installs into a very long path | Create a virtual environment in a short path and install there: `python -m venv C:\llmvenv`, then use `C:\llmvenv\Scripts\python` |
+| "PyTorch is a CPU-only build" | On Windows `pip install torch` installs the CPU build | Install a CUDA build first, using the command from [pytorch.org](https://pytorch.org/get-started/locally/), then `pip install -e ".[dev,reference]"` |
+| "An Application Control policy has blocked this file" | Windows Smart App Control, or an organisation's policy, blocks PyTorch's library. It applies to administrators too | Run in a Linux container or WSL2 (below). Turning Smart App Control off may not be reversible without reinstalling Windows, so it is not suggested |
+| "built for a newer CUDA version than the NVIDIA driver supports" | The driver is older than the PyTorch build | Update the NVIDIA driver, or install a PyTorch build for an older CUDA version |
+| "this PyTorch build only supports ..." or "no kernel image is available" | Recent PyTorch builds have no code for older cards (GTX 10-series and earlier) | Install a build for an older CUDA version, which still covers them (below) |
+
+In a container (Docker Desktop on Windows uses WSL2 and passes the GPU through):
+
+```
+docker run --rm --gpus all -v llm-pip-cache:/root/.cache/pip -v <path to this repository>:/src:ro python:3.13-slim bash -c "cp -r /src /work && cd /work && pip install -q -e '.[dev,reference]' && python scripts/gpu_check.py"
+```
+
+The repository is mounted read-only and copied inside the container, which is removed
+afterwards, so copy the report from the terminal. The install prints nothing for several
+minutes while it downloads PyTorch; `llm-pip-cache` keeps the download for the next run
+(`docker volume rm llm-pip-cache` removes it).
+
+For an older card, install a matching PyTorch build before the project, by adding this in
+front of the other `pip install` in the command above (or running it in your environment):
+
+```
+pip install -q torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126 &&
+```
+
+`2.14.1` was the newest build for CUDA 12.6 when this was written, and it runs on a GTX
+1080 Ti; the versions on offer are listed at <https://download.pytorch.org/whl/cu126/torch/>.
 
 ## Install and run the tests
 

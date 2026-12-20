@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from llmframework.calibrate import Calibration, Measurement, Shape, cache_key, load_calibration, save_calibration
+from llmframework.devices import device_problem
 from llmframework.errors import CalibrationError
 from llmframework.estimate import Candidate, Hardware, Recommendation, Workload, recommend
 
@@ -270,6 +271,9 @@ def run(
     """
     torch = _torch()
     target = _device(device)
+    problem = device_problem(torch, target)
+    if problem is not None:  # a GPU that is present but cannot run this PyTorch build
+        raise CalibrationError(problem, codes=["device_unusable"])
     hardware = hardware or detect_hardware(device)
     shape = shape_of(workload, n_heads=n_heads, vocab_size=vocab_size, lora_rank=lora_rank)
     depths = sorted({min(int(depth), workload.n_layers) for depth in depths if depth >= 1})
