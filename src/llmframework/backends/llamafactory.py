@@ -276,8 +276,8 @@ class LlamaFactoryBackend:
         visible it would split each step's records between them in its own way. None
         leaves the environment as it is.
         """
-        self._checkpoints = {ref: Path(path) for ref, path in (checkpoints or {}).items()}
-        self._tokenizer = None if tokenizer is None else Path(tokenizer)
+        self._checkpoints = {ref: Path(os.path.abspath(path)) for ref, path in (checkpoints or {}).items()}
+        self._tokenizer = None if tokenizer is None else Path(os.path.abspath(tokenizer))
         self._command = default_command() if command is None else [str(part) for part in command]
         self._environment = {
             "HF_HUB_OFFLINE": "1",  # only local files: nothing is downloaded

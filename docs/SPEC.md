@@ -1,12 +1,33 @@
 # llmframework — specification
 
-**Version 0.9.** Everything described here is implemented and tested unless it says
+**Version 0.11.** Everything described here is implemented and tested unless it says
 otherwise. Not implemented: backends other than the reference and LLaMA-Factory backends
-(§12), transforms,
-data that differs from stage to stage, and a command-line entry point.
+(§12), the `depth_upscale` transform, and a command for estimating (§2.1).
+
+The README is where to start: it shows how to install, convert data, write a recipe and
+train, and which stages and methods to choose; `WALKTHROUGHS.md` has a complete example
+for each way of training. This document is the rules.
+
+## What changed from v0.10
+
+1. **`moe_upcycle`** (§3.1, `P19`, §12.1): the reference backend converts a dense Llama or
+   Mistral checkpoint into a mixture of experts and checks that the result computes what
+   the dense model did before training it.
+2. **A command line** (§2.1): `convert`, `describe` and `train`, and a container image
+   that holds them.
 
 Words in capitals (MUST, MUST NOT, SHOULD) are requirements. Every requirement that a
 machine can check has an ID such as `M3`; the test that enforces it cites the same ID.
+
+## What changed from v0.9
+
+1. **Mixture-of-experts models** (§9 `S6`, §12.1): the reference backend builds one from a
+   blueprint, adapts an MoE checkpoint, and reports the router's expert load at every
+   step. No MoE model is trained without a router guardrail or without that report.
+2. **Data per stage** (§7, `D7`): a stage may pin its own manifest, so one recipe can
+   train on conversations and then on preferences.
+3. **A stage may say where it starts** (§10.4, `C7`): from an earlier stage or from the
+   recipe's init. A reward model is now a branch of a recipe, not its end (`B17`).
 
 ## What changed from v0.8
 
@@ -118,6 +139,43 @@ raw files ─ingest→ shards + manifest ─size/estimate→ recipe ─preflight
 Every arrow consumes pinned inputs and produces a hashed output. A run is fully described
 by `(recipe hash, manifest id, backend name + version, hardware profile)`.
 
+### 2.1 Command line
+
+`llmframework <command>`, or `python -m llmframework <command>`. Exit status: 0 done, 1
+nothing was produced, 2 it could not be done (the reason is printed with its code).
+
+- `convert PATH... --out DIR [--license ID] [--format LAYOUT] [--map NAME=FIELD]... [--root DIR] [--json]`:
+  §5 for the files and folders named, into `DIR`. Prints what was converted, the manifest
+  id, every shard and every rejection. `--sources FILE` reads a JSON list of sources
+  (`path`, `license`, `format`, `mapping`) for inputs that differ; its paths are relative
+  to the file. The raw files are never changed, and a folder that already holds shards is
+  never written over.
+- `describe PATH [--name NAME]`: the values a recipe pins for a checkpoint directory
+  (revision, tokenizer hash, architecture hash) or for a `tokenizer.json` (hash and
+  vocabulary size), printed as the recipe's `init` block.
+
+- `train RECIPE --data DIR... [--eval DIR...] --out DIR [--checkpoint NAME=DIR]... [--tokenizer FILE] [--backend auto|llamafactory|reference] [--device auto|cpu|cuda] [--resume]`:
+  §11 for every stage of the recipe (a YAML file, or JSON if it ends in `.json`). Each
+  `--data` is a folder written by `convert`; the `--eval` in the same position is its
+  held-out set. A stage is given the folder whose manifest it pins (`D7`). Without
+  `--eval` the stages train but none can be promoted. Exit status 0 means every stage was
+  promoted; 1 means the run ended without that.
+  - `--backend auto` chooses per stage. With a GPU: LLaMA-Factory for every stage it
+    declares (§12), and the reference backend for the rest, which today is building a
+    model from a blueprint and mixture-of-experts models. Without a GPU: the reference
+    backend for every stage it declares, LLaMA-Factory for the rest. The choice is
+    printed before anything runs, and it never bypasses §12: a stage no backend declares
+    is still refused.
+  - A LLaMA-Factory stage in a 16-bit precision on a machine with no GPU is refused before
+    anything runs, with the setting that makes it run (`precision: fp32`).
+
+The same commands run in a container built from the repository's `Dockerfile`, whose
+entry point is `llmframework` and whose working folder, `/work`, is where the user's
+project folder is mounted.
+
+Estimating is run from Python. Pinned ids SHOULD be quoted in YAML: an id made only of
+digits would otherwise be read as a number.
+
 ## 3. Initialization modes
 
 A recipe declares exactly one mode (`P1`).
@@ -144,6 +202,18 @@ public, so provenance can be traced end to end.
 | `moe_upcycle` | dense → mixture-of-experts, experts initialised from the dense MLP | router-collapse guardrail (§9) is mandatory; step-0 outputs MUST match the dense model within tolerance |
 | `depth_upscale` | re-stack slices of existing layers | per-layer config (e.g. attention pattern) MUST be re-mapped with the layers |
 
+- `P19` `moe_upcycle` (`experts`, `top_k`) changes the model's shape, not what it
+  computes. Every layer's MLP becomes `experts` copies of itself behind a new router that
+  sends each token to `top_k` of them with weights that sum to one, so the outputs are
+  the dense model's until training tells the experts apart. The backend MUST measure
+  this on the converted model before training it, each time one is built: the largest
+  difference between the two models' outputs on the same tokens, relative to the size of
+  the outputs, is at most 1e-4, or nothing is trained (`upcycle_mismatch`). The router is
+  new, so its weights come from the recipe's seed. The transform is applied once, to the
+  recipe's checkpoint; later stages start from a model that already has it. The first
+  stage after it MUST train in full (`unsupported_stage`): a router that has never been
+  trained cannot be left frozen. A checkpoint with no MoE counterpart to convert to is
+  refused (`unsupported_transform`), never converted approximately.
 - `P8` Every transform MUST carry `acknowledge: architecture-change`. Without it the recipe
   is rejected. This is the "gate": nobody upcycles by accident.
 - `P9` The tool MUST NOT assume a checkpoint is MoE. The family is read from the
@@ -163,7 +233,7 @@ Initialise a new dense or MoE model.
 
 - `P14` A budget (`max_gpu_hours` and/or `max_train_tokens`) is REQUIRED.
 - `P15` An abort policy (loss-spike factor, NaN behaviour) is REQUIRED.
-- `P16` The data manifest MUST be pinned by its id.
+- `P16` The data manifest MUST be pinned by its id. So is a stage's own (`D7`).
 - `P17` A recipe MUST NOT contain a field the format does not define. A misspelt field is
   an error naming the field and the closest valid one, never something silently ignored:
   `licences` for `licenses` would otherwise remove the licence allow-list. `params`
@@ -386,7 +456,7 @@ bytes. Text is normalised to NFC with `\n` line endings and no control character
 A file that yields no record gets exactly one whole-file rejection, which is what makes
 `I1` checkable.
 
-Planned but not in the first slice: near-duplicate removal, PII and secret scanning,
+Planned, not implemented: near-duplicate removal, PII and secret scanning,
 language identification, table extraction.
 
 ## 6. Manifest and provenance
@@ -429,6 +499,12 @@ The batch at a given step is a pure function of
 - `D4` Resuming against a different manifest, or with a different batch size, is an error.
 - `D5` The order does not depend on how shards were listed in the manifest.
 - `D6` Across ranks, batches are disjoint and together form the global batch.
+- `D7` A stage trains on the recipe's manifest unless it pins its own
+  (`data: {manifest: <id>}`). The licence allow-list is the recipe's and applies to every
+  stage. A run is given each dataset (a manifest, its folder and its held-out set) and
+  hands every stage the one it pins; a manifest that a stage pins and the run was not
+  given is `manifest_mismatch`, and every dataset is checked and verified before the
+  first stage trains.
 
 When the record count is not a multiple of the global batch, the stream runs on into the
 next epoch's shuffle rather than dropping or padding records. A loader with nothing to
@@ -473,6 +549,12 @@ collapse for MoE (expert-load entropy below a threshold), and budget overrun.
 - `S4` Router collapse triggers a rollback; balanced load does not.
 - `S5` A run stops when its budget (GPU-hours or training tokens) is spent. A spend that
   cannot be measured also stops it.
+- `S6` An MoE model is never trained unwatched, however the recipe came to train one (a
+  blueprint, an MoE checkpoint, or a transform). Its stage's guardrail, or the recipe's
+  abort policy, MUST set `min_router_entropy` (`missing_router_guardrail`, before any
+  compute), and the backend MUST report the expert load with every step's loss; a step
+  without it stops the run (`no_expert_load`). The load reported is that of the least
+  balanced layer: one collapsed layer is a collapse.
 - A rollback MUST restore the dataloader state **and** change something (skip the offending
   batches or scale the learning rate). The change is written to the run record.
 
@@ -531,7 +613,15 @@ no network by default, enforces time and resource limits, and logs the full traj
   uses the recipe's abort policy. The exit gate is required, and each of its entries must
   be able to block: a metric with a floor or a regression tolerance, or a divergence gate.
   These rules, and `C1`, `C3` and `C4`, are checked whenever a recipe is parsed.
-- `C6` Stages cannot be skipped: stage *k* needs the promoted checkpoint of stage *k−1*.
+- `C6` Stages cannot be skipped: they run in the order written, each needs the promoted
+  checkpoint of the stage it starts from, and the recipe stops at the first stage that is
+  not promoted.
+- `C7` A stage starts from the stage before it, unless `starts_from` names an earlier
+  stage or `init` (the recipe's init); no stage may be called `init`. Anything else is
+  `unknown_start`. `C1`–`C3` compare a stage with the one it starts from, so a branch
+  may be shorter than its sibling. Nothing starts from a `reward_model` stage
+  (`starts_from_scorer`): the stage written after one MUST say where it starts. The
+  recipe's checkpoint is the one its last stage exported.
 - Context extension SHOULD include a short-context regression gate, so longer context is
   not bought with worse short-context quality.
 
@@ -619,18 +709,27 @@ its own record, rendered configuration, checkpoints and export. Each stage shuff
 data with its own seed (the recipe's seed plus the stage's position), and the rollback
 allowance (`S3`) is per stage.
 
-Every stage trains on the recipe's one manifest and is judged on the same held-out set.
-Giving a stage its own data, as generated-data stages will need, is not supported yet.
+Every stage trains on the recipe's manifest unless it pins its own (`D7`), and is judged
+on the held-out set that belongs to its data.
 
 ### 12.1 The reference backend
 
 Plain `transformers` + PEFT, on one device, in float32. It exists to exercise the whole
 pipeline on a tiny model in CI and to be the simplest correct example of the contract.
 
-- Runs `pretrain` and `sft` stages on dense models, with full training or LoRA. It does
-  not declare QLoRA, MoE, transforms, the other stage kinds or multiple devices.
+- Runs `pretrain` and `sft` stages on dense and MoE models, with full training or LoRA. It
+  does not declare QLoRA, `depth_upscale`, the other stage kinds or multiple devices.
+- `moe_upcycle` (`P19`): converts `llama` and `mistral` checkpoints, whose layers a
+  Mixtral model shares, so every weight carries over by name and only the MLPs are
+  copied into experts. `router_aux_loss_coef` may be given in the transform. Every dense
+  weight must find a place and every converted weight a source, or the conversion fails
+  (`upcycle_failed`). Qwen2-MoE is not a target: its extra shared expert would change the
+  outputs.
 - `scratch`: builds a Llama-style decoder from the blueprint, with weights seeded by the
-  recipe. `base`: loads a checkpoint directory in the `transformers` layout. A later stage
+  recipe; for `family: moe`, a Mixtral-style one, in which every layer's MLP is
+  `moe.experts` MLPs of the blueprint's size and each token is sent to `moe.top_k` of
+  them. `blueprint.moe.params.router_aux_loss_coef` (default 0.001) weights the loss term
+  that keeps the load balanced. `base`: loads a checkpoint directory in the `transformers` layout. A later stage
   loads the previous stage's export the same way, so LoRA can follow full training.
 - A tokenizer is identified by the SHA-256 of its `tokenizer.json`.
 - A local checkpoint's revision is the first 40 hex characters of the content hash of its
@@ -651,6 +750,14 @@ pipeline on a tiny model in CI and to be the simplest correct example of the con
   carries no licence unless one is given.
 - The learning rate is a pure function of the step, so a resumed run needs no scheduler
   state. `eval_loss` is the mean negative log-likelihood per predicted token.
+- MoE (`S6`): the expert load is counted from the router's choices for every real token
+  (padding is not counted), per layer. Evaluation also reports `router_entropy`: how
+  evenly the least balanced layer spread the held-out tokens (1.0 is perfectly even),
+  which an exit gate can put a floor under. The training loss of an MoE model includes
+  its load-balancing term; `eval_loss` does not. The router is read through the model's
+  `output_router_logits`, which Mixtral and Qwen2-MoE models have; an MoE checkpoint
+  without it is refused (`unsupported_stage`). With LoRA the router itself is not
+  trained unless `lora_targets` names it.
 
 ### 12.2 The LLaMA-Factory backend
 
@@ -695,8 +802,9 @@ tested on those too.
   `kto_pair`, `orpo`, `simpo`) and `params.pref_beta` its strength.
 - `B17` A `reward_model` stage produces a scorer: a model with a value head. Its export is
   the whole model with the value head beside it (`value_head.safetensors`), and its
-  `eval_accuracy` is the share of held-out pairs it ranks correctly. No stage can follow
-  it (`unsupported_stage`): it is the end of its recipe.
+  `eval_accuracy` is the share of held-out pairs it ranks correctly. No stage can start
+  from it (`C7`; the backend also refuses one it is handed, `unsupported_stage`), so in a
+  recipe it is a branch: the stage after it names the stage it carries on from.
 - PPO is not mapped. LLaMA-Factory 0.9.5 refuses to run it unless TRL is 0.9.6 or older,
   while LLaMA-Factory itself requires TRL 0.18 or newer, so it cannot run in any
   environment LLaMA-Factory installs into. When it can, the reward model it uses will be
@@ -725,14 +833,12 @@ CPU), a real-size model, other versions of LLaMA-Factory. The automated tests us
 engine's command line, so they do not catch a change in LLaMA-Factory itself.
 
 Limits: one device; no probe of peak memory (the engine does not report it); a training
-file holds every remaining step, so several epochs repeat the data on disk; a recipe has
-one dataset, so a `dpo` stage cannot yet follow an `sft` stage in the same recipe (it can
-start from that recipe's export); no PPO.
+file holds every remaining step, so several epochs repeat the data on disk; no PPO.
 
 | Use | Candidate | Licence | State |
 |---|---|---|---|
-| CI and small runs | reference backend (`transformers` + PEFT) | Apache-2.0 | implemented |
-| base adaptation, QLoRA, real-size models | LLaMA-Factory | Apache-2.0 | implemented (§12.2) |
+| CI, small runs, from scratch, MoE | reference backend (`transformers` + PEFT) | Apache-2.0 | implemented (§12.1) |
+| base adaptation, QLoRA, preference stages, real-size models | LLaMA-Factory | Apache-2.0 | implemented (§12.2) |
 | base adaptation, post-training | Axolotl | Apache-2.0 | not started |
 | Olmo post-training | open-instruct | Apache-2.0 | not started |
 | scratch, heavy pretraining, MoE | Olmo-core | Apache-2.0 | not started |
@@ -763,5 +869,5 @@ Settled on 2026-12-20. Each records what was decided and whether it is in the co
 | 14 | Licence identifiers | SPDX ids, `LicenseRef-*`, or `UNKNOWN` (`M7`) | yes |
 | 15 | First backend | The reference adapter (`transformers` + PEFT), training a tiny model on a CPU in CI, before any real backend | yes (§12.1) |
 
-Known gap: §3.1 says the router-collapse guardrail is mandatory for `moe_upcycle`. Recipe
-validation does not enforce that yet.
+The router-collapse guardrail that §3.1 makes mandatory for `moe_upcycle` is enforced for
+every MoE model by `S6`.

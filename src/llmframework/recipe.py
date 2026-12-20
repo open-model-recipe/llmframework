@@ -19,6 +19,10 @@ A recipe document is a mapping (normally loaded from YAML)::
     abort: {loss_spike_factor: 3.0, on_nan: rollback}
     stages:
       - {name: sft, kind: sft, method: lora, max_seq_len: 4096}
+      - {name: dpo, kind: dpo, max_seq_len: 4096, data: {manifest: <manifest id>}}
+
+A stage trains on the recipe's data unless it pins its own, and starts from the stage
+before it unless ``starts_from`` names an earlier stage or ``init``.
 
 For ``mode: scratch`` the ``init`` block instead holds ``blueprint`` (``family``,
 ``vocab_size``, ``d_model``, ``n_layers``, ``n_heads``, ``max_seq_len``, and ``moe`` when
@@ -40,7 +44,7 @@ from llmframework.gates import DivergenceGate, Gate
 from llmframework.guardrails import Budget, StabilityPolicy
 from llmframework.licenses import canonical_license
 from llmframework.manifest import LicensePolicy, canonical_json
-from llmframework.stages import validate_curriculum, validate_stage
+from llmframework.stages import start_of, validate_curriculum, validate_stage
 
 SPEC_VERSION = 1
 MODES = ("base", "scratch")
@@ -66,7 +70,8 @@ FIELDS: Mapping[str, frozenset[str]] = {
     "budget": frozenset({"max_gpu_hours", "max_train_tokens"}),
     "abort": _GUARDRAIL_FIELDS | {"on_nan"},
     "stage": frozenset({"name", "kind", "method", "max_seq_len", "position_extension", "locks",
-                        "guardrail", "exit_gate", "params"}),  # fmt: skip
+                        "guardrail", "exit_gate", "params", "starts_from", "data"}),  # fmt: skip
+    "stage_data": frozenset({"manifest"}),
     "lock": frozenset({"role", "id", "version", "sha256"}),
     "guardrail": _GUARDRAIL_FIELDS,
     "gate": frozenset({"metric", "higher_is_better", "floor", "max_regression"}),
@@ -118,7 +123,21 @@ class Recipe:
 
     @property
     def manifest_id(self) -> str:
+        """The manifest every stage trains on unless it pins its own."""
         return self.doc["data"]["manifest"]
+
+    def manifest_of(self, name: str) -> str:
+        """The manifest a stage trains on: its own ``data.manifest``, or the recipe's (D7)."""
+        return (self.stage(name).get("data") or {}).get("manifest") or self.manifest_id
+
+    @property
+    def manifest_ids(self) -> tuple[str, ...]:
+        """Every manifest the recipe trains on, in the order its stages first use them."""
+        return tuple(dict.fromkeys(self.manifest_of(stage["name"]) for stage in self.stages))
+
+    def start_of(self, name: str) -> str | None:
+        """The stage that stage ``name`` starts from, or None for the recipe's init (C7)."""
+        return start_of(self.stages, name)
 
     @property
     def license_policy(self) -> LicensePolicy | None:
@@ -358,6 +377,10 @@ def parse_recipe(doc: Mapping[str, Any]) -> Recipe:
         known("stage", label, stage)
         for lock in stage.get("locks") or ():
             known("lock", f"{label}.locks", lock)
+        if "data" in stage:  # D7
+            known("stage_data", f"{label}.data", stage["data"])
+            if not _is_hex(_HEX64, _mapping(stage["data"]).get("manifest")):
+                problem("unpinned_manifest", f"{label}.data.manifest must be a manifest id (64 hex), not a path or a name")
         if "guardrail" in stage:
             known("guardrail", f"{label}.guardrail", stage["guardrail"])
             trouble = _guardrail_problem(stage["guardrail"])

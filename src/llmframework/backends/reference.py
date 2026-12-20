@@ -6,10 +6,14 @@ It exists so that the whole pipeline can be exercised end to end, in CI, on a ti
 and as the simplest correct example of the backend contract. It is not built for speed:
 one device, float32, no data workers.
 
-What it runs: ``pretrain`` and ``sft`` stages on dense models; from a blueprint (a
-Llama-style decoder with random weights) or from a checkpoint directory; full training
-or LoRA. It does not do QLoRA, MoE, transforms, or more than one device, and says so
-through ``capabilities()``.
+What it runs: ``pretrain`` and ``sft`` stages on dense and mixture-of-experts models;
+from a blueprint (a Llama-style decoder with random weights, or a Mixtral-style one for
+``family: moe``) or from a checkpoint directory; full training or LoRA. For a
+mixture-of-experts model it reports how the router spread tokens over the experts at
+every step. It converts a dense Llama or Mistral checkpoint into a mixture of experts
+(``moe_upcycle``) and checks the result against the dense model before training it. It
+does not do QLoRA, the other transforms, or more than one device, and says so through
+``capabilities()``.
 
 Training libraries are imported only when a model is actually built, so describing a
 tokenizer or a checkpoint needs none of them.
@@ -37,7 +41,8 @@ from llmframework.backends.base import (
     tree_sha256,
 )
 from llmframework.devices import device_problem
-from llmframework.errors import PreflightError
+from llmframework.errors import BackendError, PreflightError
+from llmframework.guardrails import router_entropy
 from llmframework.ingest import record_kind
 from llmframework.licenses import canonical_license
 from llmframework.manifest import canonical_json, sha256_bytes, sha256_file
@@ -63,6 +68,17 @@ DEFAULT_LEARNING_RATE = {"full": 3.0e-4, "lora": 2.0e-4}
 DECAYS = ("cosine", "linear", "constant")
 # Blueprint ``params`` this backend understands.
 BLUEPRINT_PARAMS: Mapping[str, Any] = {"mlp_ratio": 4.0, "tie_word_embeddings": False}
+# ``blueprint.moe.params``: the weight of the loss term that keeps expert load balanced.
+MOE_PARAMS: Mapping[str, Any] = {"router_aux_loss_coef": 0.001}
+# What a ``moe_upcycle`` transform may say, besides its kind and acknowledgement.
+UPCYCLE_FIELDS = frozenset({"kind", "acknowledge", "experts", "top_k", "router_aux_loss_coef"})
+# Dense architectures whose layers a Mixtral model shares, so their weights carry over.
+UPCYCLE_FROM = ("llama", "mistral")
+# Dense settings that say nothing about a Mixtral model, or name the model's own type.
+_NOT_CARRIED = frozenset({"model_type", "architectures", "pretraining_tp", "attention_bias", "mlp_bias",
+                          "_name_or_path", "transformers_version", "dtype", "torch_dtype"})  # fmt: skip
+# How far the converted model's outputs may be from the dense model's, relative to their size.
+UPCYCLE_TOLERANCE = 1.0e-4
 
 # Config fields that say how a model was saved, not what it is.
 _VOLATILE_CONFIG = frozenset({"_name_or_path", "transformers_version", "dtype", "torch_dtype"})
@@ -154,6 +170,107 @@ def _libraries():
     return torch, transformers, peft
 
 
+def _routing(model) -> tuple[int, int] | None:
+    """(experts, experts used per token) of a mixture-of-experts model; None for a dense one."""
+    config = model.config
+    experts = getattr(config, "num_local_experts", None) or getattr(config, "num_experts", None)
+    if not experts or not hasattr(config, "output_router_logits"):
+        return None
+    return int(experts), int(getattr(config, "num_experts_per_tok", None) or 1)
+
+
+def _expert_counts(torch, router_logits, mask, routing: tuple[int, int]):
+    """Per layer, how many tokens each expert was given: a (layers, experts) tensor.
+    Padding is not counted. The router's logits are one row per token position."""
+    experts, top_k = routing
+    real = mask.reshape(-1).bool()
+    counts = []
+    for logits in router_logits:
+        chosen = logits.detach()[real.to(logits.device)].topk(top_k, dim=-1).indices.reshape(-1)
+        counts.append(torch.bincount(chosen, minlength=experts)[:experts])
+    return torch.stack(counts).to("cpu", torch.float64)
+
+
+def _least_balanced(counts) -> list[float]:
+    """The expert load of the layer whose router is least balanced: one collapsed layer is
+    a collapse, however even the others are."""
+    return min((row.tolist() for row in counts), key=router_entropy)
+
+
+def upcycle_problem(config: Mapping[str, Any]) -> str | None:
+    """Why a checkpoint with this ``config.json`` cannot be converted, or None if it can."""
+    kind = config.get("model_type")
+    if kind not in UPCYCLE_FROM:
+        return (f"moe_upcycle converts {' and '.join(UPCYCLE_FROM)} models; "
+                f"there is no mixture-of-experts counterpart of a {kind} model to convert to")  # fmt: skip
+    for key in ("attention_bias", "mlp_bias"):
+        if config.get(key):
+            return f"the checkpoint has {key}, which the converted model has no place for"
+    return None
+
+
+def upcycle(torch, transformers, dense, *, experts: int, top_k: int, router_aux_loss_coef: float, seed: int):
+    """A Mixtral-style model that computes what ``dense`` computes (sparse upcycling).
+
+    Every layer's MLP becomes ``experts`` copies of itself and a new router sends each
+    token to ``top_k`` of them. The router's weights for a token sum to one and the experts
+    start identical, so the outputs are the dense model's until training tells the
+    experts apart. The router is new: its weights come from ``seed`` (P10).
+    """
+    carried = {key: value for key, value in dense.config.to_dict().items() if key not in _NOT_CARRIED}
+    config = transformers.MixtralConfig(**{**carried, "num_local_experts": experts, "num_experts_per_tok": top_k,
+                                           "router_aux_loss_coef": router_aux_loss_coef})  # fmt: skip
+    torch.manual_seed(seed)
+    model = transformers.MixtralForCausalLM(config)
+    old, new, used = dense.state_dict(), {}, set()
+
+    def take(name: str):
+        if name not in old:
+            raise BackendError(f"moe_upcycle: the dense model has no {name}", codes=["upcycle_failed"])
+        used.add(name)
+        return old[name]
+
+    for key, target in model.state_dict().items():
+        layer = key.rsplit(".mlp.", 1)[0] + ".mlp."
+        if key in old and old[key].shape == target.shape:
+            value = take(key)
+        elif key.endswith(".mlp.gate.weight"):
+            value = target  # the router: there is nothing in a dense model to start it from
+        elif key.endswith(".mlp.experts.gate_up_proj"):
+            both = torch.cat([take(layer + "gate_proj.weight"), take(layer + "up_proj.weight")])
+            value = both.unsqueeze(0).expand(experts, -1, -1)
+        elif key.endswith(".mlp.experts.down_proj"):
+            value = take(layer + "down_proj.weight").unsqueeze(0).expand(experts, -1, -1)
+        else:
+            raise BackendError(f"moe_upcycle: this version of transformers lays a Mixtral model out in a way "
+                               f"this backend does not know ({key})", codes=["upcycle_failed"])  # fmt: skip
+        if value.shape != target.shape:
+            raise BackendError(f"moe_upcycle: {key} is {tuple(target.shape)}, the dense weights give "
+                               f"{tuple(value.shape)}", codes=["upcycle_failed"])  # fmt: skip
+        new[key] = value.clone()
+    unused = sorted(old.keys() - used)
+    if unused:
+        raise BackendError(f"moe_upcycle: weights of the dense model have no place in the converted one: "
+                           f"{', '.join(unused[:4])}", codes=["upcycle_failed"])  # fmt: skip
+    model.load_state_dict(new)
+    return model
+
+
+def upcycle_difference(torch, dense, model, seed: int) -> float:
+    """The largest difference between the two models' outputs on the same tokens, relative
+    to the size of the dense model's outputs. The tokens are random, from ``seed``."""
+    generator = torch.Generator().manual_seed(seed)
+    config = dense.config
+    width = max(2, min(16, int(getattr(config, "max_position_embeddings", 16) or 16)))
+    ids = torch.randint(0, int(config.vocab_size), (2, width), generator=generator)
+    was = dense.training, model.training
+    dense.eval(), model.eval()
+    with torch.no_grad():
+        expected, found = dense(input_ids=ids).logits.double(), model(input_ids=ids).logits.double()
+    dense.train(was[0]), model.train(was[1])
+    return float((expected - found).abs().max() / expected.abs().max().clamp_min(1.0e-12))
+
+
 def _load(transformers, path: str | Path):
     """Load a model from a directory, running only the code that is installed here.
 
@@ -220,15 +337,15 @@ class ReferenceBackend:
         A name that is not listed is fetched from the Hugging Face Hub only if ``hub`` is
         true; otherwise it is an error. Nothing is downloaded unless asked for.
         """
-        self._tokenizer = None if tokenizer is None else Path(tokenizer)
-        self._checkpoints = {ref: Path(path) for ref, path in (checkpoints or {}).items()}
+        self._tokenizer = None if tokenizer is None else Path(os.path.abspath(tokenizer))
+        self._checkpoints = {ref: Path(os.path.abspath(path)) for ref, path in (checkpoints or {}).items()}
         self._hub, self._device = hub, device
         self._resolved: dict[tuple[str, str], tuple[Path, CheckpointInfo]] = {}
 
     # ------------------------------------------------------------------ describing
 
     def capabilities(self) -> frozenset[str]:
-        return frozenset({"base", "scratch", "dense", "full", "lora", "pretrain", "sft"})
+        return frozenset({"base", "scratch", "dense", "moe", "moe_upcycle", "full", "lora", "pretrain", "sft"})
 
     def versions(self) -> Mapping[str, str]:
         found = {}
@@ -329,10 +446,23 @@ class ReferenceBackend:
             options = {key: extra.get(key, default) for key, default in BLUEPRINT_PARAMS.items()}
             if blueprint["d_model"] % blueprint["n_heads"]:
                 problems.append(("invalid_param", "blueprint.d_model must be divisible by blueprint.n_heads"))
+            routing: dict[str, Any] = {}
+            if blueprint["family"] == "moe":
+                moe = blueprint["moe"]
+                given = dict(moe.get("params") or {})
+                for key in sorted(given.keys() - MOE_PARAMS.keys()):
+                    problems.append(("unknown_param", f"blueprint.moe.params.{key} is not a setting of the reference backend"))
+                coef = given.get("router_aux_loss_coef", MOE_PARAMS["router_aux_loss_coef"])
+                if isinstance(coef, bool) or not isinstance(coef, (int, float)) or not math.isfinite(coef) or coef < 0:
+                    problems.append(("invalid_param", f"blueprint.moe.params.router_aux_loss_coef: {coef!r} is not usable"))
+                # Each expert is a whole MLP of the size given: ``intermediate_size`` is per expert.
+                routing = {"num_local_experts": moe["experts"], "num_experts_per_tok": moe["top_k"],
+                           "router_aux_loss_coef": coef, "sliding_window": None}  # fmt: skip
             model = {
                 "source": "blueprint",
-                "architecture": "llama",
+                "architecture": "mixtral" if routing else "llama",
                 "config": {
+                    **routing,
                     "vocab_size": blueprint["vocab_size"],
                     "hidden_size": blueprint["d_model"],
                     "intermediate_size": int(options["mlp_ratio"] * blueprint["d_model"]),
@@ -346,6 +476,40 @@ class ReferenceBackend:
         else:
             model = {"source": "checkpoint", "checkpoint": recipe.init["checkpoint"],
                      "revision": recipe.init["revision"]}  # fmt: skip
+        start_dir = self._start_dir(recipe, origin) if not problems else None
+        if start_dir is not None:
+            try:
+                config = json.loads((Path(start_dir) / "config.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                config = {}
+            # A transform is applied once, to the recipe's checkpoint: a later stage starts
+            # from a model that already has it.
+            wanted = [t for t in recipe.init.get("transforms") or () if t.get("kind") == "moe_upcycle"]
+            if wanted and origin is None:
+                transform = wanted[0]
+                for key in sorted(transform.keys() - UPCYCLE_FIELDS):
+                    problems.append(("unknown_param", f"moe_upcycle.{key} is not a setting of the reference backend"))
+                amount, top_k = transform.get("experts"), transform.get("top_k")
+                coef = transform.get("router_aux_loss_coef", MOE_PARAMS["router_aux_loss_coef"])
+                whole = all(isinstance(value, int) and not isinstance(value, bool) for value in (amount, top_k))
+                if not whole or amount < 2 or not 1 <= top_k <= amount:
+                    problems.append(("invalid_param", "moe_upcycle needs experts (2 or more) and top_k (1 to experts)"))
+                if isinstance(coef, bool) or not isinstance(coef, (int, float)) or not math.isfinite(coef) or coef < 0:
+                    problems.append(("invalid_param", f"moe_upcycle.router_aux_loss_coef: {coef!r} is not usable"))
+                if method != "full":
+                    problems.append(("unsupported_stage",
+                                     f"a model that has just been converted has a router that has never been "
+                                     f"trained: its first stage needs full training, not {method}"))  # fmt: skip
+                trouble = upcycle_problem(config)
+                if trouble:
+                    problems.append(("unsupported_transform", trouble))
+                model["upcycle"] = {"architecture": "mixtral", "experts": amount, "top_k": top_k,
+                                    "router_aux_loss_coef": coef, "tolerance": UPCYCLE_TOLERANCE}  # fmt: skip
+            if _MOE_CONFIG & config.keys() and "output_router_logits" not in config:
+                # S6: a router that cannot be watched is not trained.
+                problems.append(("unsupported_stage",
+                                 f"the reference backend cannot observe the router of a {config.get('model_type')} "
+                                 f"model, so it cannot watch it for collapse"))  # fmt: skip
         if problems:
             codes = list(dict.fromkeys(code for code, _ in problems))
             raise PreflightError(f"stage {stage.get('name')}: " + "; ".join(m for _, m in problems), codes=codes)
@@ -409,9 +573,26 @@ class ReferenceBackend:
         start_dir = self._start_dir(recipe, origin)
         if start_dir is None:
             torch.manual_seed(settings["seed"])  # the initial weights are part of the recipe (P10)
-            model = transformers.LlamaForCausalLM(transformers.LlamaConfig(**settings["model"]["config"]))
+            config = settings["model"]["config"]
+            if settings["model"]["architecture"] == "mixtral":
+                model = transformers.MixtralForCausalLM(transformers.MixtralConfig(**config))
+            else:
+                model = transformers.LlamaForCausalLM(transformers.LlamaConfig(**config))
         else:
             model = _load(transformers, str(start_dir))
+            wanted = settings["model"].get("upcycle")
+            if wanted:
+                dense, model = model, upcycle(
+                    torch, transformers, model, experts=wanted["experts"], top_k=wanted["top_k"],
+                    router_aux_loss_coef=wanted["router_aux_loss_coef"], seed=settings["seed"],
+                )  # fmt: skip
+                difference = upcycle_difference(torch, dense, model, settings["seed"])
+                if not difference <= wanted["tolerance"]:  # §3.1: the conversion changes the shape, not the function
+                    raise BackendError(
+                        f"moe_upcycle: the converted model's outputs differ from the dense model's by "
+                        f"{difference:.3g} of their size (allowed: {wanted['tolerance']:g}); it was not trained",
+                        codes=["upcycle_mismatch"],
+                    )
         if not lora or (checkpoint is None and not trainable):
             return model
         if checkpoint is not None:
@@ -440,8 +621,17 @@ class ReferenceBackend:
         trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
         return torch.optim.AdamW(trainable, lr=settings["learning_rate"], weight_decay=settings["weight_decay"]), trainable
 
-    def _step(self, torch, model, optimizer, trainable, batch, settings: Mapping[str, Any]) -> float:
-        loss = model(**batch).loss
+    def _step(self, torch, model, optimizer, trainable, batch, settings: Mapping[str, Any],
+              routing: tuple[int, int] | None = None) -> tuple[float, list[float] | None]:  # fmt: skip
+        """One optimizer step. Returns the loss and, for a mixture-of-experts model, the
+        expert load of its least balanced layer on this batch. With a router the loss is
+        the model's own, which includes its load-balancing term."""
+        if routing is None:
+            output, load = model(**batch), None
+        else:
+            output = model(**batch, output_router_logits=True)
+            load = _least_balanced(_expert_counts(torch, output.router_logits, batch["attention_mask"], routing))
+        loss = output.loss
         value = float(loss.detach())
         if math.isfinite(value):  # a non-finite loss is reported, never applied
             optimizer.zero_grad(set_to_none=True)
@@ -449,7 +639,7 @@ class ReferenceBackend:
             if settings["grad_clip"]:
                 torch.nn.utils.clip_grad_norm_(trainable, settings["grad_clip"])
             optimizer.step()
-        return value
+        return value, load
 
     # ------------------------------------------------------------------ training
 
@@ -469,6 +659,7 @@ class ReferenceBackend:
             directory, info = self._resolve(recipe.init["checkpoint"], recipe.init["revision"])
             base = {"id": info.id, "revision": info.revision, "path": str(directory)}
         model.train()
+        routing = _routing(model)
         optimizer, trainable = self._optimizer(torch, model, settings)
         if start.checkpoint is not None:
             optimizer.load_state_dict(torch.load(Path(start.checkpoint) / "optimizer.pt", weights_only=True))
@@ -479,8 +670,11 @@ class ReferenceBackend:
             for group in optimizer.param_groups:
                 group["lr"] = rate
             batch, tokens, _ = self._collate(torch, device, encoder, data.records(step), settings["max_seq_len"])
-            loss = self._step(torch, model, optimizer, trainable, batch, settings)
-            yield Event(step, "loss", {"loss": loss, "tokens": tokens, "learning_rate": rate})
+            loss, load = self._step(torch, model, optimizer, trainable, batch, settings, routing)
+            measured = {"loss": loss, "tokens": tokens, "learning_rate": rate}
+            if load is not None:
+                measured["expert_load"] = load  # S4, S6
+            yield Event(step, "loss", measured)
             if (step + 1) % checkpoint_every == 0 or step + 1 == total_steps:
                 saved = self._save(torch, model, optimizer, recipe, stage, settings, start, step + 1, Path(out_dir), base)
                 yield Event(step + 1, "checkpoint", {"path": str(saved)})
@@ -513,6 +707,7 @@ class ReferenceBackend:
         device = self._torch_device(torch)
         model = self._model(recipe, settings, None, trainable=True, origin=origin).to(device)
         model.train()
+        routing = _routing(model)
         optimizer, trainable = self._optimizer(torch, model, settings)
         on_gpu = device.type == "cuda"
         if on_gpu:
@@ -521,7 +716,7 @@ class ReferenceBackend:
         for step in range(steps):
             batch, count, _ = self._collate(torch, device, encoder, data.records(step), settings["max_seq_len"])
             began = time.perf_counter()
-            self._step(torch, model, optimizer, trainable, batch, settings)
+            self._step(torch, model, optimizer, trainable, batch, settings, routing)
             if on_gpu:
                 torch.cuda.synchronize(device)
             if step or steps == 1:  # the first step pays for one-off set-up
@@ -534,22 +729,34 @@ class ReferenceBackend:
 
     def evaluate(self, recipe: Recipe, stage: Mapping[str, Any], checkpoint: Path | None,
                  records: Iterable[dict], *, origin: Path | None = None) -> Mapping[str, float]:  # fmt: skip
-        """``eval_loss``: mean negative log-likelihood per predicted token, in nats."""
+        """``eval_loss``: mean negative log-likelihood per predicted token, in nats. For a
+        mixture-of-experts model also ``router_entropy``: how evenly its least balanced
+        layer spread the held-out tokens over its experts (1.0 is perfectly even)."""
         torch, _, _ = _libraries()
         settings = self._settings(recipe, stage, origin)
         encoder = _Encoder(self._tokenizer_path(recipe))
         device = self._torch_device(torch)
         model = self._model(recipe, settings, checkpoint, trainable=False, origin=origin).to(device)
         model.eval()
-        total, predicted, pending = 0.0, 0, []
+        routing = _routing(model)
+        total, predicted, pending, counts = 0.0, 0, [], None
 
         def flush() -> None:
-            nonlocal total, predicted
+            nonlocal total, predicted, counts
             batch, _, targets = self._collate(torch, device, encoder, pending, settings["max_seq_len"])
-            if targets:
-                with torch.no_grad():
-                    total += float(model(**batch).loss) * targets
-                predicted += targets
+            with torch.no_grad():
+                if routing is None:
+                    loss = float(model(**batch).loss) if targets else 0.0
+                else:
+                    output = model(**batch, output_router_logits=True)
+                    seen = _expert_counts(torch, output.router_logits, batch["attention_mask"], routing)
+                    counts = seen if counts is None else counts + seen
+                    # The model adds its load-balancing term to the loss; what is reported is the language loss.
+                    extra = getattr(output, "aux_loss", None)
+                    balance = 0.0 if extra is None else float(getattr(model.config, "router_aux_loss_coef", 0.0)) * float(extra)
+                    loss = float(output.loss) - balance if targets else 0.0
+            total += loss * targets
+            predicted += targets
             pending.clear()
 
         for record in records:
@@ -558,7 +765,10 @@ class ReferenceBackend:
                 flush()
         if pending:
             flush()
-        return {"eval_loss": total / predicted if predicted else math.nan, "eval_tokens": float(predicted)}
+        metrics = {"eval_loss": total / predicted if predicted else math.nan, "eval_tokens": float(predicted)}
+        if counts is not None:
+            metrics["router_entropy"] = min(router_entropy(row.tolist()) for row in counts)
+        return metrics
 
     def export(self, checkpoint: Path, out_dir: Path, *, license: str | None = None) -> CheckpointInfo:
         """Write a self-contained ``transformers`` checkpoint: a LoRA adapter is merged into

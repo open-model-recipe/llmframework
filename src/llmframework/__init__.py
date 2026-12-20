@@ -1,10 +1,10 @@
 """llmframework: a model-agnostic, provenance-first recipe tool for producing LLMs.
 
-Status: the core is implemented and covered by the contract tests in ``tests/``: ingestion,
-manifests, recipe validation and preflight, resource estimation, the deterministic
-dataloader, guardrails, post-training locks and curricula, reward acceptance and promotion
-gates. Training backends (``llmframework.backends``) are a contract only: no adapter exists
-yet. The specification is ``docs/SPEC.md``.
+The core (ingestion, manifests, recipe validation and preflight, resource estimation, the
+deterministic dataloader, the run loop, guardrails, locks, curricula and promotion gates)
+imports nothing outside the standard library. Training is done by a backend
+(``llmframework.backends``): the reference backend or LLaMA-Factory. The command line is
+``llmframework.cli``. The specification is ``docs/SPEC.md``.
 """
 
 __version__ = "0.1.0"

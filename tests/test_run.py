@@ -11,7 +11,7 @@ import pytest
 from conftest import TOKENIZER, write_jsonl
 
 from llmframework.backends.base import Event, ProbeResult, stage_needs, tree_sha256
-from llmframework.errors import PreflightError, ResumeError, ScheduleError, TamperError, ValidationError
+from llmframework.errors import BackendError, PreflightError, ResumeError, ScheduleError, TamperError, ValidationError
 from llmframework.manifest import build_manifest
 from llmframework.recipe import CheckpointInfo, TokenizerInfo, parse_recipe
 from llmframework.record import RunRecord, read_record
@@ -598,3 +598,57 @@ def test_a_record_is_continued_not_restarted(tmp_path):
     assert [(e["seq"], e["kind"]) for e in entries] == [(0, "start"), (1, "end")] and again.head != first.head
     with pytest.raises(ValueError):
         again.append("end", seq=7)
+
+
+# ------------------------------------------------------------------ mixture-of-experts (S4, S6)
+
+class RoutedBackend(FakeBackend):
+    """The scripted backend for a mixture-of-experts model: it also reports an expert load."""
+
+    def __init__(self, load=None, **options):
+        super().__init__(capabilities=ALL | {"moe"}, **options)
+        self.load = load
+
+    def train(self, *args, **options):
+        scale = args[3].lr_scale
+        for event in super().train(*args, **options):
+            if event.kind == "loss" and self.load is not None:
+                event = Event(event.step, "loss", {**event.data, "expert_load": self.load(event.step, scale)})
+            yield event
+
+
+@pytest.fixture
+def routed(world):
+    """The same world with a mixture-of-experts blueprint and a router guardrail."""
+    world.doc["init"]["blueprint"].update(family="moe", moe={"experts": 4, "top_k": 2})
+    world.doc["abort"]["min_router_entropy"] = 0.5
+    return world
+
+
+def test_a_mixture_of_experts_model_is_not_trained_without_a_router_guardrail(routed):
+    """S6: found before any compute, for every way a recipe can come to train one."""
+    del routed.doc["abort"]["min_router_entropy"]
+    backend = RoutedBackend(load=lambda step, scale: [1, 1, 1, 1])
+    with pytest.raises(PreflightError, match="min_router_entropy") as caught:
+        routed(backend)
+    assert caught.value.codes == ("missing_router_guardrail",) and backend.seen == []
+    routed.doc["stages"][0]["guardrail"] = {"loss_spike_factor": 3.0, "min_router_entropy": 0.5}
+    assert routed(backend).status == "promoted", "a stage's own guardrail counts"
+
+
+def test_a_backend_that_cannot_show_its_router_is_stopped_at_the_first_step(routed):
+    """S6: no expert load, no way to see a collapse, so no training."""
+    backend = RoutedBackend(load=None)
+    with pytest.raises(BackendError, match="expert load") as caught:
+        routed(backend)
+    assert caught.value.codes == ("no_expert_load",) and backend.saved == []
+
+
+def test_a_collapsed_router_rolls_the_run_back_while_the_loss_still_looks_fine(routed):
+    """S4: one expert taking nearly everything at step 5, on the first attempt only."""
+    backend = RoutedBackend(load=lambda step, scale: [97, 1, 1, 1] if step == 5 and scale == 1.0 else [25, 25, 25, 25])
+    result = routed(backend)
+    entries = read_record(result.record)
+    stopped = [entry for entry in entries if entry["kind"] == "guardrail"]
+    assert [(entry["step"], entry["reason"], entry["action"]) for entry in stopped] == [(5, "router_collapse", "rollback")]
+    assert result.status == "promoted" and result.rollbacks == 1

@@ -19,6 +19,7 @@ from llmframework.backends import llamafactory  # noqa: E402
 from llmframework.backends.base import Batches, tree_sha256  # noqa: E402
 from llmframework.backends.llamafactory import (  # noqa: E402
     META_NAME,
+    VALUE_HEAD,
     LlamaFactoryBackend,
     conversation,
     default_command,
@@ -26,12 +27,12 @@ from llmframework.backends.llamafactory import (  # noqa: E402
     prompt,
 )
 from llmframework.dataloader import DeterministicLoader  # noqa: E402
-from llmframework.errors import BackendError, PreflightError, ResumeError  # noqa: E402
+from llmframework.errors import BackendError, PreflightError, ResumeError, ValidationError  # noqa: E402
 from llmframework.ingest import RecordStore, Source, convert  # noqa: E402
 from llmframework.manifest import sha256_file  # noqa: E402
 from llmframework.recipe import parse_recipe  # noqa: E402
 from llmframework.record import read_record  # noqa: E402
-from llmframework.run import run_recipe, run_stage  # noqa: E402
+from llmframework.run import Dataset, run_recipe, run_stage  # noqa: E402
 
 STANDIN = Path(__file__).with_name("standin_llamafactory.py")
 GATE = [{"metric": "eval_loss", "higher_is_better": False, "max_regression": 0.0}]
@@ -437,16 +438,44 @@ def test_a_reward_model_keeps_its_value_head_when_exported(world, method):
     assert gate_of(result)["candidate"]["eval_accuracy"] > gate_of(result)["baseline"]["eval_accuracy"]
 
 
-def test_no_stage_can_follow_a_reward_model(world):
+def test_no_stage_can_start_from_a_reward_model(world):
     """B17: a reward model scores replies; it is not a model to go on training."""
     doc = changed(world, kind="reward_model")
     doc["data"]["manifest"] = world.pairs.id
     doc["stages"].append({**copy.deepcopy(doc["stages"][0]), "name": "after", "kind": "dpo"})
-    with pytest.raises(PreflightError, match="reward model") as caught:
-        run_recipe(parse_recipe(doc), backend=backend_for(world, "after-reward"), manifest=world.pairs,
-                   data_root=world.pairs_root, out_dir=world.root / "runs" / "after-reward",
-                   eval_manifest=world.pairs_eval, eval_root=world.pairs_eval_root)  # fmt: skip
+    with pytest.raises(ValidationError) as caught:  # found in the recipe itself (C7)
+        parse_recipe(doc)
+    assert "starts_from_scorer" in caught.value.codes
+    scorer = other(world, "scorer", "reward_model", "pairs").exported
+    after = changed(world, kind="dpo")
+    after["data"]["manifest"] = world.pairs.id
+    after["stages"].insert(0, {**copy.deepcopy(after["stages"][0]), "name": "before"})
+    with pytest.raises(PreflightError, match="reward model") as caught:  # and by the backend, whatever it is handed
+        run_stage(parse_recipe(after), "sft", backend=backend_for(world, "after-reward"), manifest=world.pairs,
+                  data_root=world.pairs_root, out_dir=world.root / "runs" / "after-reward", origin=scorer)  # fmt: skip
     assert caught.value.codes == ("unsupported_stage",)
+
+
+def test_supervised_training_then_preferences_then_a_scorer_in_one_recipe(world):
+    """D7, C7: each stage on its own kind of data; the scorer branches off and the recipe goes on."""
+    doc = changed(world)
+    first = doc["stages"][0]
+    doc["stages"] = [
+        first,
+        {**copy.deepcopy(first), "name": "scorer", "kind": "reward_model", "data": {"manifest": world.pairs.id}},
+        {**copy.deepcopy(first), "name": "dpo", "kind": "dpo", "starts_from": "sft", "data": {"manifest": world.pairs.id}},
+    ]
+    result = run_recipe(
+        parse_recipe(doc), backend=backend_for(world, "mixed"), out_dir=world.root / "runs" / "mixed",
+        datasets=[Dataset(world.chats, world.chats_root, world.chats_eval, world.chats_eval_root),
+                  Dataset(world.pairs, world.pairs_root, world.pairs_eval, world.pairs_eval_root)],
+    )  # fmt: skip
+    assert result.complete and [stage.stage for stage in result.stages] == ["sft", "scorer", "dpo"]
+    sft, scorer, dpo = [launch["config"] for launch in launches(world, "mixed") if launch["config"].get("do_train")]
+    assert [config["stage"] for config in (sft, scorer, dpo)] == ["sft", "rm", "dpo"]
+    exported = str(result.stages[0].exported)
+    assert scorer["model_name_or_path"] == exported and dpo["model_name_or_path"] == exported
+    assert (result.stages[1].exported / VALUE_HEAD).is_file() and not (result.checkpoint / VALUE_HEAD).exists()
 
 
 @pytest.mark.parametrize("kind, data", [("sft", "pairs"), ("dpo", "chats"), ("kto", "pairs"), ("dpo", "feedback"),
@@ -501,3 +530,17 @@ def test_full_training_on_text_then_lora_on_what_it_produced(world):
     assert json.loads((result.checkpoint / "weights.json").read_text(encoding="utf-8")) == {"steps": 10, "merged": True}
     final = result.stages[0].checkpoint
     assert not (result.stages[0].exported / "optimizer.pt").exists() and (final / "optimizer.pt").exists()
+
+
+def test_folders_given_relative_to_where_the_command_is_typed_work(world, monkeypatch):
+    """The engine is started inside the run's folder, so a folder named relative to the
+    user's own would be looked for in the wrong place: every folder is made absolute first."""
+    monkeypatch.chdir(world.root)
+    trace = world.root / "trace" / "relative"
+    backend = LlamaFactoryBackend(checkpoints={"local/tiny": Path("tiny")}, command=[sys.executable, str(STANDIN)],
+                                  environment={"STANDIN_TRACE": str(trace)})  # fmt: skip
+    result = run_stage(parse_recipe(world.recipe), "sft", backend=backend, manifest=world.chats,
+                       data_root=Path(world.chats_root.name), out_dir=Path("runs") / "relative",
+                       eval_manifest=world.chats_eval, eval_root=Path(world.chats_eval_root.name))  # fmt: skip
+    assert result.status == "promoted" and result.checkpoint.is_absolute()
+    assert result.exported == world.root / "runs" / "relative" / "export" and (result.exported / "config.json").is_file()

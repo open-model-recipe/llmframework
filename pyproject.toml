@@ -22,6 +22,9 @@ dependencies = [
     "tokenizers>=0.22",
 ]
 
+[project.scripts]
+llmframework = "llmframework.cli:main"
+
 [project.urls]
 Repository = "https://github.com/open-model-recipe/llmframework"
 

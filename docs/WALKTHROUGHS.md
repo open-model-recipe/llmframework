@@ -1,0 +1,443 @@
+# Walkthroughs: one for each way of training
+
+Every walkthrough is the same four commands. Only the recipe, and what is in your files,
+changes.
+
+| Step | Command | What it does |
+|---|---|---|
+| 1 | `convert` | Turns your raw files into training data, once for each set of files |
+| 2 | `describe` | Prints the values a recipe needs for your model (or tokenizer) |
+| 3 | (write `recipe.yaml`) | Says what to train, on what, and what the result must pass |
+| 4 | `train` | Checks everything, trains, judges the result, and writes the model |
+
+Pick the walkthrough that matches what you have:
+
+| You have | Walkthrough |
+|---|---|
+| Example conversations, and a model to adapt | [1. Adapt a model to your conversations](#1-adapt-a-model-to-your-conversations) |
+| The same, but the model does not fit in your GPU's memory | [2. The same with less memory](#2-the-same-with-less-memory-qlora) |
+| Documents the model should know | [3. Teach a model your documents, then your conversations](#3-teach-a-model-your-documents-then-your-conversations) |
+| Pairs of better and worse answers, or thumbs-up and thumbs-down ratings | [4. Improve a model from preferences](#4-improve-a-model-from-preferences) |
+| A lot of text and no model | [5. Train a new model from scratch](#5-train-a-new-model-from-scratch) |
+| The wish for a mixture-of-experts (MoE) model | [6. Train an MoE model from scratch](#6-train-an-moe-model-from-scratch) or [7. Convert a model to MoE](#7-convert-a-model-to-moe) |
+
+## How to run the commands
+
+There are two ways. What you type after `llmframework` is the same in both.
+
+**On your own machine**, after `python -m pip install -e ".[dev]"` in a clone of the
+repository. Run the commands from your project folder:
+
+```
+python -m llmframework convert raw --license MIT --out data
+```
+
+**In a container**, with nothing installed but Docker. Build the image once, from a clone
+of the repository:
+
+```
+docker build -t llmframework .
+```
+
+Then run the commands with your project folder mounted as `/work`:
+
+```
+docker run --rm --gpus all -v ${PWD}:/work llmframework convert raw --license MIT --out data
+```
+
+`${PWD}` is the current folder in PowerShell; in other shells write `"$PWD"`. Paths in a
+command are inside your project folder. Leave out `--gpus all` on a machine with no NVIDIA
+GPU. For a graphics card too old for current PyTorch (GTX 10-series and earlier),
+build the image with an older PyTorch:
+
+```
+docker build -t llmframework --build-arg TORCH="torch==2.14.1 torchvision torchaudio --index-url https://download.pytorch.org/whl/cu126" .
+```
+
+The walkthroughs write commands the first way. In a container, replace
+`python -m llmframework` with `docker run --rm --gpus all -v ${PWD}:/work llmframework`.
+
+A model to adapt is a folder holding `config.json`, the weights and `tokenizer.json`. One
+from the Hugging Face Hub is downloaded into such a folder with
+`hf download <model name> --local-dir checkpoints/base-model`.
+
+## Converting is the same command for every way of training
+
+The `convert` command does not change with the kind of training. What matters is what is
+in your files, because each kind of training stage reads one kind of record:
+
+| Stage `kind` | A record is | A line of a `.jsonl` file looks like | Other files that work |
+|---|---|---|---|
+| `pretrain` | plain text | `{"text": "Any text at all."}` | `.txt`, `.md`, `.html`, `.pdf`, `.docx`: one record per file |
+| `sft` | a conversation | `{"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]}` | Alpaca, ShareGPT and OpenAI files: add `--format` |
+| `dpo`, `reward_model` | a prompt with a better and a worse reply | `{"messages": [{"role": "user", "content": "Hi"}], "chosen": "Hello, how can I help?", "rejected": "What?"}` | the same layouts, with `chosen` and `rejected` |
+| `kto` | a conversation whose last reply is rated | `{"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}], "label": true}` | the same layouts, with `label` |
+
+So a recipe with two kinds of stage needs two conversions, into two folders. Three things
+are the same every time:
+
+- Give the licence of the files with `--license` (for example `MIT`, `Apache-2.0`,
+  `CC-BY-4.0`, or `LicenseRef-<name>` for your own terms).
+- Convert a small held-out set the same way into its own folder. The model is judged on
+  it and never trained on it.
+- Keep the **manifest id** the command prints. The recipe names its data by that id.
+
+## 1. Adapt a model to your conversations
+
+The usual case, and often the only stage you need.
+
+**You need:** conversations in `raw/chats.jsonl`, a few more in `raw-held-out/chats.jsonl`,
+and a model in `checkpoints/base-model` (a folder with `config.json`, the weights and
+`tokenizer.json`).
+
+```
+python -m llmframework convert raw/chats.jsonl --license MIT --out data
+python -m llmframework convert raw-held-out/chats.jsonl --license MIT --out eval
+python -m llmframework describe checkpoints/base-model --name my-org/base-model
+```
+
+For a ShareGPT file add `--format sharegpt`; for an Alpaca file, `--format alpaca`.
+
+Save as `recipe.yaml`, filling in what the commands printed:
+
+```yaml
+# recipe: adapt a model to your conversations
+spec: 1
+name: my-assistant
+init:
+  mode: base
+  checkpoint: my-org/base-model
+  revision: "<revision printed by describe>"
+  tokenizer_sha256: "<tokenizer_sha256 printed by describe>"
+data:
+  manifest: "<manifest id printed by the first convert>"
+  licenses: [MIT, Apache-2.0]        # your data's licence, and the model's own
+budget: {max_gpu_hours: 4}
+abort: {loss_spike_factor: 3.0, on_nan: rollback}
+stages:
+  - name: sft
+    kind: sft
+    method: lora
+    max_seq_len: 1024
+    params: {batch_size: 4, epochs: 3, checkpoint_every: 100, learning_rate: 2.0e-4}
+    exit_gate:
+      - {metric: eval_loss, higher_is_better: false, max_regression: 0.0}
+```
+
+```
+python -m llmframework train recipe.yaml --data data --eval eval --out runs/my-assistant --checkpoint my-org/base-model=checkpoints/base-model
+```
+
+The finished model is in `runs/my-assistant/01-sft/export`: a complete model, with the
+changes merged in, that loads like any other.
+
+## 2. The same with less memory (QLoRA)
+
+If the model does not fit in your GPU's memory with `lora`, change one line of the recipe
+in walkthrough 1. Everything else, and every command, stays the same:
+
+```yaml
+    method: qlora
+```
+
+QLoRA holds the model in 4-bit while training, which takes about a quarter of the memory
+for the weights. It needs a GPU.
+
+## 3. Teach a model your documents, then your conversations
+
+Two stages: `pretrain` on the documents, then `sft` on the conversations. Two kinds of
+record, so two conversions (four with the held-out sets).
+
+**You need:** documents in `raw/docs/` (any mix of text, Markdown, HTML, PDF and Word
+files), conversations in `raw/chats.jsonl`, held-out files for each, and a model.
+
+```
+python -m llmframework convert raw/docs --license CC-BY-4.0 --out data/docs
+python -m llmframework convert raw-held-out/docs --license CC-BY-4.0 --out eval/docs
+python -m llmframework convert raw/chats.jsonl --license MIT --out data/chats
+python -m llmframework convert raw-held-out/chats.jsonl --license MIT --out eval/chats
+python -m llmframework describe checkpoints/base-model --name my-org/base-model
+```
+
+```yaml
+# recipe: documents, then conversations
+spec: 1
+name: my-specialist
+init:
+  mode: base
+  checkpoint: my-org/base-model
+  revision: "<revision printed by describe>"
+  tokenizer_sha256: "<tokenizer_sha256 printed by describe>"
+data:
+  manifest: "<manifest id of data/docs>"
+  licenses: [CC-BY-4.0, MIT, Apache-2.0]
+budget: {max_gpu_hours: 12}
+abort: {loss_spike_factor: 3.0, on_nan: rollback}
+stages:
+  - name: documents
+    kind: pretrain
+    method: lora
+    max_seq_len: 1024
+    params: {batch_size: 4, epochs: 1, checkpoint_every: 200, learning_rate: 1.0e-4}
+    exit_gate:
+      - {metric: eval_loss, higher_is_better: false, max_regression: 0.0}
+  - name: conversations
+    kind: sft
+    method: lora
+    max_seq_len: 1024
+    data: {manifest: "<manifest id of data/chats>"}     # this stage's own data
+    params: {batch_size: 4, epochs: 3, checkpoint_every: 100, learning_rate: 2.0e-4}
+    exit_gate:
+      - {metric: eval_loss, higher_is_better: false, max_regression: 0.0}
+```
+
+Give `train` each data folder, with its held-out folder in the same position:
+
+```
+python -m llmframework train recipe.yaml --data data/docs --eval eval/docs --data data/chats --eval eval/chats --out runs/my-specialist --checkpoint my-org/base-model=checkpoints/base-model
+```
+
+The second stage starts from the model the first one produced. The finished model is in
+`runs/my-specialist/02-conversations/export`.
+
+## 4. Improve a model from preferences
+
+After a model can answer, preference data shifts which answers it gives. Use `dpo` if you
+have pairs of a better and a worse reply to the same prompt, or `kto` if you have single
+replies rated good or bad. Both run on LLaMA-Factory.
+
+**You need:** conversations as in walkthrough 1, and preference pairs in
+`raw/pairs.jsonl` (see the table above for what a line looks like), with held-out files
+for each.
+
+```
+python -m llmframework convert raw/chats.jsonl --license MIT --out data/chats
+python -m llmframework convert raw-held-out/chats.jsonl --license MIT --out eval/chats
+python -m llmframework convert raw/pairs.jsonl --license MIT --out data/pairs
+python -m llmframework convert raw-held-out/pairs.jsonl --license MIT --out eval/pairs
+python -m llmframework describe checkpoints/base-model --name my-org/base-model
+```
+
+```yaml
+# recipe: conversations, then preferences
+spec: 1
+name: my-assistant-preferred
+init:
+  mode: base
+  checkpoint: my-org/base-model
+  revision: "<revision printed by describe>"
+  tokenizer_sha256: "<tokenizer_sha256 printed by describe>"
+data:
+  manifest: "<manifest id of data/chats>"
+  licenses: [MIT, Apache-2.0]
+budget: {max_gpu_hours: 8}
+abort: {loss_spike_factor: 3.0, on_nan: rollback}
+stages:
+  - name: sft
+    kind: sft
+    method: lora
+    max_seq_len: 1024
+    params: {batch_size: 4, epochs: 3, checkpoint_every: 100, learning_rate: 2.0e-4}
+    exit_gate:
+      - {metric: eval_loss, higher_is_better: false, max_regression: 0.0}
+  - name: dpo
+    kind: dpo
+    method: lora
+    max_seq_len: 1024
+    data: {manifest: "<manifest id of data/pairs>"}
+    params: {batch_size: 2, epochs: 2, checkpoint_every: 100, learning_rate: 5.0e-5}
+    exit_gate:
+      - {metric: eval_loss, higher_is_better: false, max_regression: 0.0}
+      - {metric: eval_accuracy, higher_is_better: true, floor: 0.6}
+```
+
+```
+python -m llmframework train recipe.yaml --data data/chats --eval eval/chats --data data/pairs --eval eval/pairs --out runs/my-assistant-preferred --checkpoint my-org/base-model=checkpoints/base-model
+```
+
+`eval_accuracy` is the share of held-out pairs in which the model now prefers the better
+reply. A `dpo` stage reads two replies for each example, so its batch size is half that
+of the `sft` stage here.
+
+Variations, each a change to the `dpo` stage only:
+
+- **Ratings in place of pairs:** `kind: kto`, with data whose records carry `label`. It
+  reports no `eval_accuracy`, so leave that gate out.
+- **ORPO or SimPO:** add `pref_loss: orpo` (or `simpo`) to the stage's `params`.
+- **A scorer of answers as well:** add a stage with `kind: reward_model` on the pairs. It
+  is a side branch, so the stage after it must say where it carries on from:
+  `starts_from: sft`.
+
+## 5. Train a new model from scratch
+
+A new model needs a lot of text and a tokenizer. The tool does not make tokenizers: use
+the `tokenizer.json` of an existing model whose vocabulary suits your text.
+
+**You need:** text in `raw/text/`, held-out text, and `tokenizer/tokenizer.json`.
+
+```
+python -m llmframework convert raw/text --license CC-BY-4.0 --out data
+python -m llmframework convert raw-held-out/text --license CC-BY-4.0 --out eval
+python -m llmframework describe tokenizer/tokenizer.json
+```
+
+`describe` prints the tokenizer's hash and its vocabulary size; both go in the recipe.
+The blueprint is the model's size: `d_model` is its width, `n_layers` its depth.
+
+```yaml
+# recipe: a new model from scratch
+spec: 1
+name: my-small-model
+init:
+  mode: scratch
+  tokenizer_sha256: "<tokenizer_sha256 printed by describe>"
+  seed: 1
+  schedule: {warmup_steps: 500, peak_lr: 3.0e-4, decay: cosine}
+  blueprint:
+    family: dense
+    vocab_size: 32000                # the vocab_size printed by describe
+    d_model: 512
+    n_layers: 8
+    n_heads: 8
+    max_seq_len: 1024
+data:
+  manifest: "<manifest id printed by the first convert>"
+  licenses: [CC-BY-4.0]
+budget: {max_gpu_hours: 24}
+abort: {loss_spike_factor: 3.0, on_nan: rollback}
+stages:
+  - name: pretrain
+    kind: pretrain
+    method: full
+    max_seq_len: 1024
+    params: {batch_size: 16, epochs: 1, checkpoint_every: 500}
+    exit_gate:
+      - {metric: eval_loss, higher_is_better: false, max_regression: 0.0}
+```
+
+```
+python -m llmframework train recipe.yaml --data data --eval eval --out runs/my-small-model --tokenizer tokenizer/tokenizer.json
+```
+
+A model from scratch is always trained with `method: full`. To teach it conversations
+afterwards, add an `sft` stage as in walkthrough 3.
+
+## 6. Train an MoE model from scratch
+
+The same as walkthrough 5, with three changes to the recipe: the blueprint says `moe`,
+the abort policy sets `min_router_entropy`, and the gate can hold the experts to being
+used. The commands are the same.
+
+```yaml
+# recipe: a mixture-of-experts model from scratch
+spec: 1
+name: my-small-moe
+init:
+  mode: scratch
+  tokenizer_sha256: "<tokenizer_sha256 printed by describe>"
+  seed: 1
+  schedule: {warmup_steps: 500, peak_lr: 3.0e-4, decay: cosine}
+  blueprint:
+    family: moe
+    moe: {experts: 8, top_k: 2}      # 8 experts in every layer; each token goes to 2
+    vocab_size: 32000
+    d_model: 512
+    n_layers: 8
+    n_heads: 8
+    max_seq_len: 1024
+data:
+  manifest: "<manifest id printed by the first convert>"
+  licenses: [CC-BY-4.0]
+budget: {max_gpu_hours: 24}
+abort: {loss_spike_factor: 3.0, on_nan: rollback, min_router_entropy: 0.5}
+stages:
+  - name: pretrain
+    kind: pretrain
+    method: full
+    max_seq_len: 1024
+    params: {batch_size: 16, epochs: 1, checkpoint_every: 500}
+    exit_gate:
+      - {metric: eval_loss, higher_is_better: false, max_regression: 0.0}
+      - {metric: router_entropy, higher_is_better: true, floor: 0.6}
+```
+
+```
+python -m llmframework train recipe.yaml --data data --eval eval --out runs/my-small-moe --tokenizer tokenizer/tokenizer.json
+```
+
+`min_router_entropy` is required for an MoE model: if the router starts sending nearly
+everything to one expert, the run rolls back. With `experts: 8` the model holds eight
+copies of every layer's feed-forward block, so it is several times the size of the dense
+model with the same blueprint.
+
+## 7. Convert a model to MoE
+
+Turns a dense Llama or Mistral model into an MoE model, then trains it. The converted
+model starts out giving exactly the answers the dense one gave, which the tool checks
+before it trains anything; training then makes the experts differ.
+
+**You need:** a dense Llama-style or Mistral-style model in `checkpoints/base-model`, and
+training data as in walkthrough 3 (text) or walkthrough 1 (conversations).
+
+```
+python -m llmframework convert raw/docs --license CC-BY-4.0 --out data
+python -m llmframework convert raw-held-out/docs --license CC-BY-4.0 --out eval
+python -m llmframework describe checkpoints/base-model --name my-org/base-model
+```
+
+```yaml
+# recipe: convert a dense model to a mixture of experts
+spec: 1
+name: my-model-as-moe
+init:
+  mode: base
+  checkpoint: my-org/base-model
+  revision: "<revision printed by describe>"
+  tokenizer_sha256: "<tokenizer_sha256 printed by describe>"
+  seed: 1
+  transforms:
+    - {kind: moe_upcycle, experts: 4, top_k: 2, acknowledge: architecture-change}
+data:
+  manifest: "<manifest id printed by the first convert>"
+  licenses: [CC-BY-4.0, Apache-2.0]
+budget: {max_gpu_hours: 24}
+abort: {loss_spike_factor: 3.0, on_nan: rollback, min_router_entropy: 0.5}
+stages:
+  - name: convert
+    kind: pretrain
+    method: full                     # required for the first stage after converting
+    max_seq_len: 1024
+    params: {batch_size: 8, epochs: 1, checkpoint_every: 200, learning_rate: 5.0e-5}
+    exit_gate:
+      - {metric: eval_loss, higher_is_better: false, max_regression: 0.0}
+      - {metric: router_entropy, higher_is_better: true, floor: 0.6}
+```
+
+```
+python -m llmframework train recipe.yaml --data data --eval eval --out runs/my-model-as-moe --checkpoint my-org/base-model=checkpoints/base-model
+```
+
+`acknowledge: architecture-change` is required: it is how the recipe says the change of
+architecture is meant. The converted model is `experts` times the size of the dense one in
+its feed-forward blocks, and the first stage trains all of it, so this needs far more
+memory than adapting the dense model. Later stages can use `lora`.
+
+## When a command stops with an error
+
+Every error names what is wrong, with a code in square brackets. The ones people meet
+first:
+
+| Error | What it means | What to do |
+|---|---|---|
+| `output_not_empty` | The `--out` folder of `convert` already holds data | Choose a new folder, or delete the old one. A conversion is never written over |
+| `manifest_mismatch` | The data given to `train` is not the data the recipe pins | Put the manifest id that `convert` printed for that folder in the recipe |
+| `revision_mismatch`, `tokenizer_mismatch` | The checkpoint or tokenizer is not the one the recipe pins | Run `describe` again and copy its values |
+| `license_not_allowed` | The data's licence or the model's own is not on the recipe's `licenses` list | Add it, if you are allowed to train on it. A model folder with no model card has no licence: add a `README.md` that starts with `---`, `license: apache-2.0`, `---` (and run `describe` again) |
+| `run_exists` | The `--out` folder of `train` already holds a run | Add `--resume` to continue it, or choose a new folder |
+| `missing_router_guardrail` | An MoE recipe without `min_router_entropy` | Add it to `abort` |
+| `checkpoint_not_found` | The recipe names a checkpoint `train` was not given | Add `--checkpoint NAME=FOLDER` |
+| "needs a GPU ... add `precision: fp32`" | A LLaMA-Factory stage on a machine with no GPU | Add `precision: fp32` to that stage's `params` |
+
+A stage that trains but ends `blocked` did not pass its exit gate: the model was not
+better than where it started on the held-out set. The stage's folder has the record of
+what happened.

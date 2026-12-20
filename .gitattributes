@@ -1,0 +1,2 @@
+# The container build reads this file on Linux whatever the checkout machine is.
+Dockerfile text eol=lf

@@ -1,0 +1,12 @@
+# Only the package itself goes into the image.
+.git
+.claude
+.venv
+**/__pycache__
+*.egg-info
+tests
+docs
+assets
+runs
+*.json
+!pyproject.toml

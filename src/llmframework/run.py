@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -30,6 +31,7 @@ from llmframework.backends.base import (
 )
 from llmframework.dataloader import DeterministicLoader
 from llmframework.errors import (
+    BackendError,
     PreflightError,
     RecipeError,
     ResumeError,
@@ -83,6 +85,17 @@ class StageResult:
 
 
 @dataclass(frozen=True)
+class Dataset:
+    """A training set and the held-out set its stages are judged on. ``run_recipe`` gives
+    each stage the dataset whose manifest the stage pins (D7)."""
+
+    manifest: Manifest
+    root: Path
+    eval_manifest: Manifest | None = None
+    eval_root: Path | None = None  # default: ``root``
+
+
+@dataclass(frozen=True)
 class RecipeResult:
     status: str  # the status of the last stage that ran
     stages: tuple[StageResult, ...]
@@ -119,7 +132,7 @@ def plan_stage(stage: Mapping[str, Any], steps_per_epoch: int) -> Plan:
     return Plan(batch_size_of(stage), total, min(every, total))
 
 
-def check_stage(recipe: Recipe, stage: Mapping[str, Any], backend: Backend, manifest: Manifest,
+def check_stage(recipe: Recipe, stage: Mapping[str, Any], backend: Backend, manifest: Manifest | None,
                 ) -> tuple[TokenizerInfo | None, CheckpointInfo | None]:  # fmt: skip
     """Everything that can be checked before any compute is spent (B1, B2, §3).
 
@@ -131,18 +144,26 @@ def check_stage(recipe: Recipe, stage: Mapping[str, Any], backend: Backend, mani
     def collect(error: RecipeError) -> None:
         problems.extend((code, str(error)) for code in error.codes)
 
-    if manifest.id != recipe.manifest_id:  # B2
+    pinned = recipe.manifest_of(stage["name"])  # B2, D7
+    if manifest is None:
         problems.append(("manifest_mismatch",
-                         f"the recipe pins manifest {recipe.manifest_id[:12]}…, this is {manifest.id[:12]}…"))  # fmt: skip
+                         f"stage {stage['name']} pins manifest {pinned[:12]}…, which was not given"))  # fmt: skip
+    elif manifest.id != pinned:
+        problems.append(("manifest_mismatch",
+                         f"stage {stage['name']} pins manifest {pinned[:12]}…, this is {manifest.id[:12]}…"))  # fmt: skip
     checkpoint = tokenizer = None
     if recipe.mode == "base":
         try:
             checkpoint = backend.describe_checkpoint(recipe.init["checkpoint"], recipe.init["revision"])
         except PreflightError as error:
             collect(error)
-    missing = sorted(stage_needs(recipe, stage, checkpoint) - backend.capabilities())  # B1
-    for need in missing:
+    needs = stage_needs(recipe, stage, checkpoint)
+    for need in sorted(needs - backend.capabilities()):  # B1
         problems.append((f"backend_cannot:{need}", f"the {backend.name} backend does not support {need}"))
+    if "moe" in needs and recipe.guardrail(stage["name"]).min_router_entropy is None:  # S6
+        problems.append(("missing_router_guardrail",
+                         f"stage {stage['name']} trains a mixture-of-experts model: its guardrail (or the recipe's "
+                         f"abort policy) needs min_router_entropy"))  # fmt: skip
     if recipe.mode == "scratch" or checkpoint is not None:
         try:
             tokenizer = backend.describe_tokenizer(recipe)
@@ -209,6 +230,13 @@ def _stage_index(recipe: Recipe, stage_name: str) -> int:
     return [stage.get("name") for stage in recipe.stages].index(recipe.stage(stage_name)["name"])
 
 
+def _absolute(path: Path | str | None) -> Path | None:
+    """A backend may hand a folder to another program, which runs somewhere else: every
+    folder of a run is absolute from the start. Not ``resolve()``, which follows links and
+    would change the path the user gave."""
+    return None if path is None else Path(os.path.abspath(path))
+
+
 def run_stage(
     recipe: Recipe,
     stage_name: str,
@@ -233,25 +261,29 @@ def run_stage(
     """Train one stage and decide on promotion.
 
     The first stage starts from the recipe's ``init``. Any later stage starts from
-    ``origin``, the checkpoint exported by the stage before it, and is refused without one
-    (C6); ``run_recipe`` supplies it. ``spent_before`` is the (tokens, device-hours) earlier
-    stages used, which count against the same budget (B5).
+    ``origin``, the checkpoint exported by the stage it starts from (the one before it, or
+    the one its ``starts_from`` names), and is refused without one (C6, C7); ``run_recipe``
+    supplies it. ``manifest`` is the one the stage pins: its own, or the recipe's (D7).
+    ``spent_before`` is the (tokens, device-hours) earlier stages used, which count against
+    the same budget (B5).
 
     ``out_dir`` receives the run record, the backend's rendered configuration, the
     checkpoints and, for a promoted stage, the exported checkpoint. A directory that
     already holds a run is only continued with ``resume=True`` (A3). Without an evaluation
     set the exit gate cannot be established, so the result is ``blocked`` (B6).
     """
+    out_dir, data_root = _absolute(out_dir), _absolute(data_root)
+    eval_root, origin = _absolute(eval_root), _absolute(origin)
     stage = recipe.stage(stage_name)
     index = _stage_index(recipe, stage_name)
-    if index and origin is None:  # C6
+    start = recipe.start_of(stage["name"])
+    if start is not None and origin is None:  # C6
         raise ScheduleError(
-            f"stage {stage_name} starts from the promoted checkpoint of {recipe.stages[index - 1]['name']}; "
-            f"none was given",
+            f"stage {stage_name} starts from the promoted checkpoint of {start}; none was given",
             codes=["stage_skipped"],
         )
-    if not index and origin is not None:
-        raise ScheduleError(f"{stage_name} is the first stage: it starts from the recipe's init", codes=["unexpected_origin"])
+    if start is None and origin is not None:
+        raise ScheduleError(f"{stage_name} starts from the recipe's init, not from a checkpoint", codes=["unexpected_origin"])
     origin = None if origin is None else Path(origin)
     origin_sha = None if origin is None else tree_sha256(origin)
     out_dir, data_root = Path(out_dir), Path(data_root)
@@ -264,6 +296,7 @@ def run_stage(
 
     # ---- before any compute: B1, B2, §3
     tokenizer, checkpoint = check_stage(recipe, stage, backend, manifest)
+    routed = "moe" in stage_needs(recipe, stage, checkpoint)  # a model with a router to watch (S6)
     if verify:
         verify_manifest(manifest, data_root)  # M2, M3
     policy = recipe.license_policy
@@ -351,6 +384,12 @@ def run_stage(
         try:
             for event in events:
                 if event.kind == "loss":
+                    if routed and event.data.get("expert_load") is None:  # S6
+                        raise BackendError(
+                            f"the {backend.name} backend trained a mixture-of-experts model without reporting "
+                            f"its expert load, so router collapse could not be watched for",
+                            codes=["no_expert_load"],
+                        )
                     tokens += int(event.data.get("tokens", 0))
                     loss = float(event.data["loss"])
                     action = monitor.observe(event.step, loss, expert_load=event.data.get("expert_load"))
@@ -474,27 +513,43 @@ def run_recipe(
     recipe: Recipe,
     *,
     backend: Backend | Mapping[str, Backend],
-    manifest: Manifest,
-    data_root: Path,
     out_dir: Path,
+    manifest: Manifest | None = None,
+    data_root: Path | None = None,
     eval_manifest: Manifest | None = None,
     eval_root: Path | None = None,
+    datasets: Sequence[Dataset] = (),
     resume: bool = False,
     verify: bool = True,
     **options: Any,
 ) -> RecipeResult:
-    """Run every stage of a recipe in order, each from the checkpoint the one before promoted.
+    """Run every stage of a recipe in order, each from the checkpoint promoted by the stage
+    it starts from: the one before it, unless its ``starts_from`` names another (C7).
 
-    ``backend`` is one backend for every stage, or a backend per stage name. The run stops
-    at the first stage that is not promoted (C6), and all stages share the recipe's budget
+    ``backend`` is one backend for every stage, or a backend per stage name. The data is
+    ``manifest`` with ``data_root`` (and the evaluation set), or ``datasets`` when stages
+    pin different manifests; each stage is given the one it pins (D7). The run stops at
+    the first stage that is not promoted (C6), and all stages share the recipe's budget
     (B5). With ``resume=True``, stages that already ended are not run again: a promoted
     one hands its exported checkpoint on, any other outcome ends the recipe as it did
     before. ``options`` are passed to ``run_stage``.
     """
-    out_dir, data_root = Path(out_dir), Path(data_root)
+    out_dir = _absolute(out_dir)
+    given = list(datasets)
+    if manifest is not None:
+        if data_root is None:
+            raise ValueError("a manifest needs its data_root")
+        given.insert(0, Dataset(manifest, Path(data_root), eval_manifest, eval_root))
+    elif data_root is not None or eval_manifest is not None or eval_root is not None:
+        raise ValueError("data_root and the evaluation set belong to manifest; with datasets, put them in each Dataset")
+    if not given:
+        raise ValueError("give the data: manifest and data_root, or datasets")
+    by_id = {dataset.manifest.id: dataset for dataset in given}
     options.pop("export", None)  # the export is the hand-over between stages: always made
     stages = recipe.stages
     names = [stage["name"] for stage in stages]
+    # With one dataset every stage is checked against it; with several, each against its own.
+    data = {name: by_id.get(recipe.manifest_of(name), given[0] if len(given) == 1 else None) for name in names}
     if isinstance(backend, Mapping):
         missing = [name for name in names if name not in backend]
         if missing:
@@ -511,28 +566,32 @@ def run_recipe(
     problems: list[tuple[str, str]] = []
     for stage in stages:
         try:
-            check_stage(recipe, stage, backends[stage["name"]], manifest)
+            dataset = data[stage["name"]]
+            check_stage(recipe, stage, backends[stage["name"]], None if dataset is None else dataset.manifest)
         except PreflightError as error:
             problems.extend((code, str(error)) for code in error.codes)
     if problems:
         codes = list(dict.fromkeys(code for code, _ in problems))
         raise PreflightError("; ".join(dict.fromkeys(message for _, message in problems)), codes=codes)
     if verify:
-        verify_manifest(manifest, data_root)
-        if eval_manifest is not None:
-            verify_manifest(eval_manifest, Path(eval_root) if eval_root is not None else data_root)
+        for dataset in {id(dataset): dataset for dataset in data.values()}.values():
+            verify_manifest(dataset.manifest, Path(dataset.root))
+            if dataset.eval_manifest is not None:
+                verify_manifest(dataset.eval_manifest, Path(dataset.eval_root if dataset.eval_root is not None else dataset.root))
 
     results: list[StageResult] = []
     promoted: list[str] = []
-    origin: Path | None = None
+    exports: dict[str, Path | None] = {}
     tokens, hours = 0, 0.0
     while (name := next_stage(stages, promoted)) is not None:
         directory = stage_dir(recipe, out_dir, name)
         result = _recorded_result(directory, name)
         if result is None:
+            dataset, start = data[name], recipe.start_of(name)
             result = run_stage(
-                recipe, name, backend=backends[name], manifest=manifest, data_root=data_root, out_dir=directory,
-                eval_manifest=eval_manifest, eval_root=eval_root, origin=origin, spent_before=(tokens, hours),
+                recipe, name, backend=backends[name], manifest=dataset.manifest, data_root=Path(dataset.root),
+                out_dir=directory, eval_manifest=dataset.eval_manifest, eval_root=dataset.eval_root,
+                origin=None if start is None else exports[start], spent_before=(tokens, hours),
                 resume=(directory / RECORD_NAME).exists(), verify=False, **options,
             )  # fmt: skip
         results.append(result)
@@ -540,6 +599,7 @@ def run_recipe(
         if result.status != "promoted":
             break
         promoted.append(name)
-        origin = result.exported
+        exports[name] = result.exported
     done: Sequence[StageResult] = results
-    return RecipeResult(status=done[-1].status, stages=tuple(done), complete=promoted == names, checkpoint=origin)
+    return RecipeResult(status=done[-1].status, stages=tuple(done), complete=promoted == names,
+                        checkpoint=exports[promoted[-1]] if promoted else None)  # fmt: skip

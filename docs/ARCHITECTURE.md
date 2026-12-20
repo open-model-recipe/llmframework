@@ -1,4 +1,7 @@
-# Architecture: minimal vertical slice
+# Architecture
+
+How the code is laid out, and how a training backend plugs in. To use the tool, start with
+the README; for the rules, see `SPEC.md`.
 
 ## Principle
 
@@ -18,31 +21,33 @@ engine of one adapter, and through it PyTorch, `transformers` and PEFT.
                  │                                        └──► gates ◄───────┘         │
                  └──────────┬───────────────────────────────────┬─────────────────────┘
                    extractor adapters                    backend adapters
-                 (pdf, html, json, text)        (reference, Axolotl, open-instruct,
-                                                        Olmo-core, TorchTitan)
+              (pdf, docx, html, json, tables)      (reference, LLaMA-Factory; others
+                                                    behind the same contract later)
 ```
 
-## The first slice
+## One path through every layer
 
-One thin path through every layer, small enough to run on a CPU:
+Small enough to run on a CPU, and what `tests/test_pipeline.py` does end to end:
 
-1. `ingest` three files (HTML, JSONL, PDF) into shards and a manifest.
-2. `estimate` VRAM and GPU-hours for a tiny model on the local machine.
-3. `preflight` a `base` recipe and a `scratch` recipe.
-4. Train a few hundred steps with the **reference backend** using the deterministic loader.
-5. Interrupt and resume; confirm the data order is unchanged.
+1. `ingest` raw files into shards and a manifest.
+2. `estimate` VRAM and GPU-hours for the model on the local machine.
+3. `preflight` the recipe against the tokenizer, the checkpoint and the data.
+4. Train with a backend, which is handed each step's records by the deterministic loader.
+5. Interrupt and resume; the data order is unchanged.
 6. Evaluate, and run the promotion gate against the starting checkpoint.
 
-Everything after that (real backends, RL environments, MoE) plugs into the same seams.
+Everything else (more backends, more stage kinds, MoE) plugs into the same seams.
 
 ## File layout
 
 ```
 docs/
   SPEC.md            normative spec, with invariant IDs
-  REVIEW.md          ambiguities, missing invariants, failure modes
+  WALKTHROUGHS.md    a complete example, commands and recipe, for each way of training
+  REVIEW.md          history: what the first draft of the spec left unclear
   ARCHITECTURE.md    this file
 src/llmframework/
+  cli.py             the command line: convert, describe, train; chooses a backend per stage
   errors.py          exception hierarchy with stable problem codes
   manifest.py        Shard, Manifest, build / save / load / verify, licence selection
   ingest.py          Source, convert(): raw files → shards + manifest; the four kinds of record
@@ -62,7 +67,7 @@ src/llmframework/
   gates.py           promotion gates
   backends/
     base.py          Backend protocol, capabilities, events (pure)
-    reference.py     transformers + PEFT on one device; the only module that needs them
+    reference.py     transformers + PEFT on one device, dense and MoE, and the dense-to-MoE conversion
     llamafactory.py  LLaMA-Factory (a dependency), started as a separate program through its command line
     (axolotl.py, open_instruct.py, olmo_core.py, torchtitan.py: not started)
 scripts/
@@ -89,6 +94,10 @@ tests/
   test_licenses.py            M7
   test_benchmark.py           the benchmark itself (skipped without PyTorch)
   test_run.py                 A1–A3, B1–B8, with a scripted backend
+  test_stage_data.py          D7, C7: data per stage, and where a stage starts
+  test_moe.py                 S4, S6, P19: mixture-of-experts models and the dense-to-MoE conversion, for real
+  test_cli.py                 the command line
+  test_docs.py                every recipe, command and link in the README and the walkthroughs
   test_reference_backend.py   real training on a CPU (skipped without transformers and PEFT)
   test_llamafactory_backend.py  B12–B17, against a stand-in for the LLaMA-Factory command line
   standin_llamafactory.py     that stand-in: same files in and out, no machine learning
@@ -104,12 +113,15 @@ class Backend(Protocol):
     def versions(self) -> Mapping[str, str]: ...              # for the run record
     def describe_tokenizer(self, recipe) -> TokenizerInfo: ...
     def describe_checkpoint(self, ref, revision) -> CheckpointInfo: ...
-    def render(self, recipe, stage, out_dir) -> list[Path]:   # native config files, for review
-    def probe(self, recipe, stage, data, steps) -> ProbeResult:     # measured peak memory, tokens/s
-    def train(self, recipe, stage, data, start, *, out_dir, total_steps, checkpoint_every) -> Iterator[Event]: ...
-    def evaluate(self, recipe, stage, checkpoint, records) -> Mapping[str, float]: ...
+    def render(self, recipe, stage, out_dir, *, origin=None) -> list[Path]:   # native config files, for review
+    def probe(self, recipe, stage, data, steps, *, origin=None) -> ProbeResult:     # measured peak memory, tokens/s
+    def train(self, recipe, stage, data, start, *, out_dir, total_steps, checkpoint_every, origin=None) -> Iterator[Event]: ...
+    def evaluate(self, recipe, stage, checkpoint, records, *, origin=None) -> Mapping[str, float]: ...
     def export(self, checkpoint, out_dir) -> CheckpointInfo: ...
 ```
+
+`origin` is where a stage starts when that is not the recipe's `init`: the checkpoint
+exported by an earlier stage.
 
 `run.run_stage` is the only caller. It checks the stage against the backend, verifies the
 data, hands the backend the records of each step in the core's order, and reads the events
@@ -137,18 +149,18 @@ Rules for adapters:
 - `train` is a generator and must be lazy: the core judges each loss before the backend
   does anything else, and stops it by closing the generator. Backends do not decide
   rollbacks, budgets or promotion.
+- A backend that trains a mixture-of-experts model reports its expert load with every
+  loss; the core stops one that does not.
 
-| Stage need | First choice | Alternative |
+| Stage need | Backend today | Candidates for real-size runs |
 |---|---|---|
-| CI, tiny runs, first slice | reference (`transformers` + PEFT) | |
-| `base` SFT / LoRA / QLoRA | Axolotl | reference |
-| Olmo-family post-training (SFT, preference, RL) | open-instruct | Axolotl |
-| `scratch` dense pretraining | Olmo-core | TorchTitan |
-| `scratch` or upcycled MoE | TorchTitan | Olmo-core |
+| CI, small runs, training from scratch | reference (`transformers` + PEFT) | Olmo-core, TorchTitan |
+| `base` SFT with LoRA or QLoRA, preference stages, reward models | LLaMA-Factory | Axolotl, open-instruct |
+| MoE: from scratch, adapted, or converted from dense | reference | TorchTitan, Olmo-core |
 
-## Order of implementation
+## What is built, in the order it was built
 
-Done (the core, all of it tested on a CPU):
+Done:
 
 1. `errors`, `manifest`, licence selection, and `ingest` for text, Markdown, HTML, XML,
    DOCX, PDF, JSON, JSONL, CSV, TSV, XLSX and XLS.
@@ -161,10 +173,15 @@ Done (the core, all of it tested on a CPU):
 7. The run loop (`run`), the run record (`record`) and the reference backend, with real
    end-to-end training runs of a tiny model: from scratch, and LoRA on a checkpoint.
 8. Chaining stages: each starts from the checkpoint the previous one promoted and exported.
+9. The LLaMA-Factory backend: QLoRA, and preference (`dpo`, `kto`) and reward-model stages.
+10. Data per stage, and stages that branch off an earlier one.
+11. Mixture-of-experts models on the reference backend, and converting a dense checkpoint
+    to one (`moe_upcycle`).
+12. The command line (`convert`, `describe`, `train`) and a container image for it.
 
 Still to do:
 
-9. A command-line entry point.
-10. Data per stage, for stages that train on generated data.
-11. Real backends, one at a time, each behind the same contract tests.
-12. Transforms (MoE upcycling, depth up-scaling), which need a backend that supports them.
+13. A command for estimating.
+14. The rest of LLaMA-Factory's methods (freeze-tuning, OFT), training on several GPUs.
+15. More backends, one at a time, each behind the same contract tests.
+16. The `depth_upscale` transform, and the post-training stage kinds no backend runs yet.

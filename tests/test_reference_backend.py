@@ -236,7 +236,8 @@ def test_the_tokenizer_in_use_must_be_the_one_the_recipe_pins(world, tmp_path):
         (lambda doc: doc["stages"][0].update(method="lora"), {"unsupported_stage"}),
         (lambda doc: doc["stages"][0].update(method="qlora"), {"backend_cannot:qlora"}),
         (lambda doc: doc["stages"][0].update(kind="agentic_rl"), {"backend_cannot:agentic_rl"}),
-        (lambda doc: doc["init"]["blueprint"].update(family="moe", moe={"experts": 4, "top_k": 2}), {"backend_cannot:moe"}),
+        (lambda doc: doc["init"]["blueprint"].update(family="moe", moe={"experts": 4, "top_k": 2}), {"missing_router_guardrail"}),
+        (lambda doc: doc["init"].update(transforms=[]) or doc["stages"][0].update(kind="dpo"), {"backend_cannot:dpo"}),
         (lambda doc: doc["stages"][0]["params"].update(learning_rte=0.1), {"unknown_param"}),
         (lambda doc: doc["stages"][0]["params"].update(learning_rate=-1), {"invalid_param"}),
         (lambda doc: doc["init"]["blueprint"].update(params={"activation": "relu"}), {"unknown_param"}),
@@ -435,3 +436,28 @@ def test_the_learning_rate_is_a_pure_function_of_the_step():
     assert rate(55, scale=0.5) == pytest.approx(0.25)
     assert learning_rate(50, 100, peak=2.0, warmup=0, decay="linear") == pytest.approx(1.0)
     assert learning_rate(99, 100, peak=2.0, warmup=0, decay="constant") == 2.0
+
+
+# ------------------------------------------------------------------ from the command line
+
+def test_the_train_command_runs_a_recipe_from_files(world, capsys):
+    """The same run as above, started the way the README says: a recipe file and folders written by convert."""
+    from llmframework.cli import main
+
+    recipe = world.root / "recipe-for-command.json"
+    recipe.write_text(json.dumps(world.scratch), encoding="utf-8")
+    arguments = ["train", str(recipe), "--data", str(world.cats_root), "--tokenizer", str(world.tokenizer_file), "--device", "cpu"]
+    out = world.root / "from-command"
+    assert main(arguments + ["--eval", str(world.cats_eval_root), "--out", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert "pretrain: pretrain, full, on the reference backend, starting from the recipe's blueprint" in printed
+    assert "pretrain: promoted after 24 steps" in printed and "eval_loss:" in printed
+    assert f"Done. The model is in {out / '01-pretrain' / 'export'}" in printed and (out / "01-pretrain" / "export" / "config.json").is_file()
+
+    assert main(arguments + ["--eval", str(world.cats_eval_root), "--out", str(out)]) == 2, "a run is never written over"
+    refusal = capsys.readouterr().err
+    assert "run_exists" in refusal and "add --resume" in refusal
+
+    assert main(arguments + ["--out", str(world.root / "from-command-unjudged")]) == 1, "trained, but not promoted"
+    printed = capsys.readouterr().out
+    assert "nothing can be promoted without a held-out set" in printed and "did not finish" in printed

@@ -1,6 +1,6 @@
 """Post-training stages: provenance locks and curriculum ordering.
 
-Spec: ``docs/SPEC.md`` §10.1 (L1–L5) and §10.4 (C1–C6).
+Spec: ``docs/SPEC.md`` §10.1 (L1–L5) and §10.4 (C1–C7).
 
 A stage is a mapping::
 
@@ -8,6 +8,8 @@ A stage is a mapping::
     kind: constitutional_rlaif       # pretrain | sft | dpo | kto | reward_model | distillation |
                                      # constitutional_rlaif | honesty_calibration | agentic_rl |
                                      # context_extension
+    starts_from: sft                 # optional: an earlier stage, or init. Default: the stage before
+    data: {manifest: <manifest id>}  # optional: this stage's own data. Default: the recipe's
     max_seq_len: 8192
     position_extension: yarn         # only when max_seq_len exceeds the model's positions
     locks:
@@ -38,13 +40,16 @@ FLOATING_VERSIONS = frozenset({"latest", "main", "master", "head", "stable", ""}
 # pretrain trains on text and sft on conversations. dpo and reward_model train on
 # preferences (a prompt with a better and a worse reply), kto on feedback (a conversation
 # whose last reply is marked wanted or unwanted). A reward_model stage produces a scorer,
-# not a language model, so no stage can follow it.
+# not a language model, so no stage can start from it.
 STAGE_KINDS = frozenset(
     {"pretrain", "sft", "dpo", "kto", "reward_model", "distillation", "constitutional_rlaif", "honesty_calibration",
      "agentic_rl", "context_extension"}
 )  # fmt: skip
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+
+# What a stage's ``starts_from`` says to start from the recipe's init, not from a stage.
+INIT = "init"
 
 
 @dataclass(frozen=True)
@@ -178,20 +183,34 @@ def check_generated_shard(shard_lineage: Mapping[str, Any], pinned: Sequence[Loc
         raise ProvenanceLockError("; ".join(m for _, m in problems), codes=_unique([c for c, _ in problems]))
 
 
+def start_of(stages: Sequence[Mapping[str, Any]], name: str) -> str | None:
+    """The stage whose promoted checkpoint stage ``name`` starts from, or None when it
+    starts from the recipe's init. A stage starts from the one before it unless it says
+    otherwise with ``starts_from`` (C7)."""
+    names = [stage.get("name") for stage in stages]
+    index = names.index(name)
+    chosen = stages[index].get("starts_from")
+    if chosen is None:
+        return names[index - 1] if index else None
+    return None if chosen == INIT else chosen
+
+
 def validate_curriculum(stages: Sequence[Mapping[str, Any]], *, max_positions: int, max_growth: float = 4.0) -> None:
-    """Check stage order (C1–C5).
+    """Check stage order (C1–C5, C7).
 
     Raises ``ScheduleError`` with ``context_not_monotonic``, ``context_exceeds_positions``,
     ``context_growth_too_large``, ``duplicate_stage``, ``missing_guardrail`` or
-    ``missing_exit_gate`` (and ``missing_name`` / ``missing_context``).
+    ``missing_exit_gate`` (and ``missing_name`` / ``missing_context``); for where a stage
+    starts, ``unknown_start``, ``starts_from_scorer`` and ``reserved_name``.
 
-    A stage that declares ``position_extension`` raises the positions available to the
-    stages after it.
+    Context is compared with the stage a stage starts from, which is the one before it
+    unless it names another. A stage that declares ``position_extension`` raises the
+    positions available to the stages that start from it.
     """
     problems: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    positions = max_positions
-    previous: int | None = None
+    seen: dict[str, Mapping[str, Any]] = {}
+    left: dict[str, tuple[int | None, float]] = {}  # stage → the context and positions it ends with
+    before: tuple[int | None, float] = (None, max_positions)
     for index, stage in enumerate(stages):
         name = stage.get("name")
         label = name or f"#{index + 1}"
@@ -199,17 +218,35 @@ def validate_curriculum(stages: Sequence[Mapping[str, Any]], *, max_positions: i
             problems.append(("missing_name", f"stage {label} has no name"))
         elif name in seen:
             problems.append(("duplicate_stage", f"stage name {name} is used twice"))  # C4
-        seen.add(name)
+        elif name == INIT:
+            problems.append(("reserved_name", f"a stage cannot be called {INIT}: that names the recipe's init"))
         if not stage.get("guardrail"):
             problems.append(("missing_guardrail", f"stage {label} declares no guardrail"))  # C5
         if not stage.get("exit_gate"):
             problems.append(("missing_exit_gate", f"stage {label} declares no exit gate"))  # C5
 
+        start, parent = stage.get("starts_from"), stages[index - 1] if index else None  # C7
+        previous, positions = before
+        if start == INIT:
+            (previous, positions), parent = (None, max_positions), None
+        elif isinstance(start, str) and start in seen and start != name:
+            (previous, positions), parent = left.get(start, before), seen[start]
+        elif start is not None:
+            problems.append(("unknown_start", f"stage {label} starts from {start!r}, which is not an earlier stage or {INIT}"))
+        if parent is not None and parent.get("kind") == "reward_model":
+            problems.append(
+                ("starts_from_scorer",
+                 f"stage {label} would start from {parent.get('name')}, a reward model, which is not trained "
+                 f"further; say which stage it starts from with starts_from")
+            )  # fmt: skip
+        if name:
+            seen.setdefault(name, stage)
+
         length = stage.get("max_seq_len")
         if isinstance(length, bool) or not isinstance(length, int) or length < 1:
             problems.append(("missing_context", f"stage {label} needs a positive max_seq_len"))
-            continue
-        if previous is not None:
+            length = previous
+        elif previous is not None:
             if length < previous:  # C1
                 problems.append(("context_not_monotonic", f"stage {label} shrinks context {previous} → {length}"))
             elif length > previous * max_growth:  # C3
@@ -217,7 +254,7 @@ def validate_curriculum(stages: Sequence[Mapping[str, Any]], *, max_positions: i
                     ("context_growth_too_large",
                      f"stage {label} grows context {previous} → {length}, more than {max_growth:g}×")
                 )  # fmt: skip
-        if length > positions:  # C2
+        if length is not None and length > positions:  # C2
             if stage.get("position_extension"):
                 positions = length
             else:
@@ -226,7 +263,9 @@ def validate_curriculum(stages: Sequence[Mapping[str, Any]], *, max_positions: i
                      f"stage {label} needs {length} positions, the model has {positions}; "
                      f"declare a position_extension")
                 )  # fmt: skip
-        previous = length
+        before = (length, positions)
+        if name:
+            left.setdefault(name, before)
     if problems:
         raise ScheduleError("; ".join(m for _, m in problems), codes=_unique([c for c, _ in problems]))
 

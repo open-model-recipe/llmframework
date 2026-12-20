@@ -1,5 +1,9 @@
 # Review of spec v0.1: ambiguities, missing invariants, failure modes
 
+This is a record of how the specification came to be, kept for the reasoning behind its
+rules. It describes the first draft, not the tool as it is now: for that, read the README
+and `SPEC.md`.
+
 Each item says what was unclear or missing and how v0.2 resolves it. **Open** means it still
 needed a decision (now settled: see `SPEC.md` §13). IDs in brackets are the invariants in `SPEC.md`.
 
