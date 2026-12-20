@@ -1,12 +1,33 @@
 # llmframework — specification
 
-**Version 0.11.** Everything described here is implemented and tested unless it says
+**Version 0.13.** Everything described here is implemented and tested unless it says
 otherwise. Not implemented: backends other than the reference and LLaMA-Factory backends
 (§12), the `depth_upscale` transform, and a command for estimating (§2.1).
 
 The README is where to start: it shows how to install, convert data, write a recipe and
 train, and which stages and methods to choose; `WALKTHROUGHS.md` has a complete example
 for each way of training. This document is the rules.
+
+## What changed from v0.12
+
+1. **Collections with a converter of their own** (§5, `I18`–`I20`): a Stack Exchange data
+   dump becomes conversations or preferences, Project Gutenberg texts become the books
+   without the notices around them, and the documentation files of Git repositories
+   become text. Chosen with `--format`, adjusted with `--set` (§2.1).
+2. **Left out is not rejected** (§5, `I1`): what a collection's options pass over is
+   counted by reason. reStructuredText and DocBook SGML are read; a folder whose name
+   begins with a dot is not.
+3. **A `recipe` command** (§2.1, `W1`–`W4`) writes the recipe for the data and the model
+   at hand, so that no id is copied by hand.
+4. **`install.py`** (§2.1, `W5`) installs everything a command needs and checks it; the
+   container image is built by the same script.
+
+## What changed from v0.11
+
+1. **Long documents are split** (§5, `I15`): a text record longer than a limit becomes
+   several, so a book is trained on whole and not cut to a stage's context.
+2. **PDF text is cleaned** (§5, `I16`) of running headers, footers, page numbers and
+   line-end hyphenation, and files that read badly are named (`I17`).
 
 ## What changed from v0.10
 
@@ -141,15 +162,49 @@ by `(recipe hash, manifest id, backend name + version, hardware profile)`.
 
 ### 2.1 Command line
 
+`python install.py [--older-gpu | --torch SPEC] [--check]`, from a clone, installs the
+project and everything its commands need into the Python that runs it.
+
+- `W5` After installing it MUST check each part a command needs (the project, PyTorch,
+  `transformers`, PEFT, `tokenizers`, LLaMA-Factory, PyYAML, and the readers for PDF and
+  Excel files) in a new process, say whether PyTorch can use a GPU and what to do if
+  not, and exit with 0 only if nothing is missing. `--check` does only that. The
+  container image is built by running the same script, so a build that lacks a part
+  fails.
+
 `llmframework <command>`, or `python -m llmframework <command>`. Exit status: 0 done, 1
 nothing was produced, 2 it could not be done (the reason is printed with its code).
 
-- `convert PATH... --out DIR [--license ID] [--format LAYOUT] [--map NAME=FIELD]... [--root DIR] [--json]`:
+- `convert PATH... --out DIR [--license ID] [--format NAME] [--set NAME=VALUE]... [--map NAME=FIELD]... [--max-chars N] [--root DIR] [--json]`:
   §5 for the files and folders named, into `DIR`. Prints what was converted, the manifest
-  id, every shard and every rejection. `--sources FILE` reads a JSON list of sources
-  (`path`, `license`, `format`, `mapping`) for inputs that differ; its paths are relative
-  to the file. The raw files are never changed, and a folder that already holds shards is
+  id, every shard, every rejection, how many long documents were split (`I15`), the
+  length of the longest text record, every notice (`I17`), and what was left out, by
+  reason (`I1`). `--format` names what the files already are: a layout (`I13`) or a
+  collection (`I18`–`I20`), whose options `--set` gives. A conversion of a collection
+  prints how far it is, to standard error. `--sources FILE` reads a JSON list of sources
+  (`path`, `license`, `format`, `mapping`, `options`) for inputs that differ; its paths
+  are relative to the file. The raw files are never changed, and a folder that already holds shards is
   never written over.
+- `recipe --data DIR... (--checkpoint [NAME=]DIR | --tokenizer FILE) [--eval DIR...] [--name NAME] [--method lora|qlora|full] [--max-seq-len N] [--batch-size N] [--max-gpu-hours H] [--moe EXPERTS] [--d-model N] [--n-layers N] [--n-heads N] [--out FILE]`:
+  writes a recipe (YAML, or JSON if `FILE` ends in `.json`; default `recipe.yaml`) and
+  prints its stages and the `train` command for it.
+  - `W1` There is one stage for each `--data` folder, by the kind of its records: text
+    `pretrain`, conversations `sft`, preferences `dpo`, feedback `kto`. Stages are in
+    that order whatever order the folders are named in; folders of one kind keep theirs.
+    A stage is named after its kind, and after its folder too where two share a kind. A
+    folder that mixes kinds, holds nothing trainable, or repeats another is refused.
+  - `W2` Nothing a recipe pins is typed: the manifest id of each folder, the
+    checkpoint's revision and tokenizer hash (or the tokenizer's hash and vocabulary
+    size), and `data.licenses`, which is the licences of the data and of the model.
+  - `W3` `--checkpoint` gives `mode: base`, `--tokenizer` `mode: scratch` with a
+    blueprint of `--d-model`, `--n-layers` and `--n-heads`; exactly one is given. `--moe`
+    makes a new model a mixture of experts and adds `moe_upcycle` to a checkpoint, with
+    `min_router_entropy` and a `router_entropy` gate. The first stage of a new or
+    converted model is `full`; every other stage uses `--method`. `max_seq_len` is 1024,
+    or what the checkpoint can read if that is less; more than it can read is refused.
+    A `dpo` or `kto` stage has half the batch size, and `dpo` an `eval_accuracy` gate.
+  - `W4` The recipe is checked as §3 before it is written, the file reads back as the
+    same recipe, and an existing file is never written over.
 - `describe PATH [--name NAME]`: the values a recipe pins for a checkpoint directory
   (revision, tokenizer hash, architecture hash) or for a `tokenizer.json` (hash and
   vocabulary size), printed as the recipe's `init` block.
@@ -168,6 +223,9 @@ nothing was produced, 2 it could not be done (the reason is printed with its cod
     is still refused.
   - A LLaMA-Factory stage in a 16-bit precision on a machine with no GPU is refused before
     anything runs, with the setting that makes it run (`precision: fp32`).
+  - Before anything runs, each stage's records are measured against its `max_seq_len`,
+    and the number that look more than a quarter over it (at 4 bytes a token) is printed
+    with the `--max-chars` that would avoid it. It is a note, not a refusal.
 
 The same commands run in a container built from the repository's `Dockerfile`, whose
 entry point is `llmframework` and whose working folder, `/work`, is where the user's
@@ -394,8 +452,9 @@ cached by device, software and shape, and can be shared between users of the sam
 
 Converts raw files into canonical records, grouped into shards and described by a manifest.
 
-**Formats (v1)**: plain text, Markdown, HTML, XML, DOCX, PDF (text layer), JSON, JSONL, CSV,
-TSV, XLSX and XLS. Extractors are plug-ins keyed by file suffix, each with a name and
+**Formats (v1)**: plain text, Markdown, reStructuredText, DocBook SGML, HTML, XML, DOCX, PDF
+(text layer), JSON, JSONL, CSV, TSV, XLSX and XLS. Under a folder, nothing inside a folder
+whose name begins with a dot is read. Extractors are plug-ins keyed by file suffix, each with a name and
 version. PDF, XLSX and XLS need an optional library (`pypdf`, `openpyxl`, `xlrd`); where it
 is missing the file is rejected with `extractor_unavailable`. An extractor's version
 includes its library's version, because a new release may read the same file differently.
@@ -403,7 +462,8 @@ Scanned PDFs need OCR, which is out of scope for v1: they are rejected with `nee
 never emitted as empty documents.
 
 **Canonical record**: `{id, <content>, source: {path, sha256, license, extractor,
-extractor_version}}`, where the content is one of four kinds:
+extractor_version}}` (and `part`, `parts` for a piece of a split document, `item` for a
+record of a collection), where the content is one of four kinds:
 
 | Kind | Content | Trains |
 |---|---|---|
@@ -418,8 +478,11 @@ inputs, so the result does not depend on where the corpus is mounted. Shards are
 JSONL with sorted keys and `\n` line endings, so the same input always produces the same
 bytes. Text is normalised to NFC with `\n` line endings and no control characters.
 
-- `I1` Every input is accounted for: `discovered = converted + rejected`. Nothing is
-  dropped silently; each rejection has a reason code.
+- `I1` Every input is accounted for: `discovered = converted + rejected + passed over`.
+  Nothing is dropped silently; each rejection has a reason code. Passed over is a file
+  that gave no record only because the options of its collection (`I18`–`I20`) left its
+  content out; what is left out is counted by reason in the report, and is not a
+  rejection.
 - `I2` Ingestion is deterministic: same inputs and extractor versions → same manifest id.
 - `I3` Every record carries the SHA-256 of the source file it came from.
 - `I4` HTML extraction keeps visible text and drops scripts, styles and navigation.
@@ -453,8 +516,82 @@ bytes. Text is normalised to NFC with `\n` line endings and no control character
   conversation, which would train on something the data does not say. The JSON and JSONL
   extractors are version 2 for this reason.
 
-A file that yields no record gets exactly one whole-file rejection, which is what makes
-`I1` checkable.
+- `I15` A training stage cuts a record to its context length (§12), so a text record
+  longer than `max_chars` characters (default 3000; 0 never splits) MUST be split into
+  several records of at most that length, in order. A piece ends, in order of preference,
+  at a blank line, at a line that ends a sentence (the end of a paragraph, where there is
+  one paragraph to a line), at the end of a sentence, at the end of a line, at a space,
+  and only in a stretch with none of these inside a word. Only the separator at a division
+  is dropped: no text is lost, repeated or changed. The pieces of one record are of
+  similar size, and a Markdown heading stays with the text under it. Each piece carries
+  its place as `source.part` and `source.parts`. The first piece keeps the identity an
+  unsplit record has, so records that are not long are unchanged. A shard that holds a
+  split record says so in its lineage (`split: {max_chars, version}`), which makes the
+  limit part of the manifest id (`I2`); a shard that holds none is the shard it would be
+  with any limit. Conversations, preferences and feedback are never split. Applies to
+  every text record, whatever the format of its file.
+- `I16` A PDF gives pages, not a text. Three things the page layout adds MUST be undone,
+  and nothing else changed (the PDF extractor is version 2 for this reason):
+  - A line among the first two or last two of a page is dropped when the same line, with
+    its numbers set aside, is among them on at least 3 pages and on at least 3 in 10 of the
+    pages from its first to its last. That is a running header, a footer or a page
+    number; a heading that recurs once a chapter is too sparse to qualify.
+  - A word broken by a hyphen at the end of a line is joined to the next line when that
+    begins with a lower-case letter. A soft hyphen is always removed.
+  - A page that does not end a sentence is joined to the next by a line break, and one
+    that does by a paragraph break.
+  Not done, and said in the README: reading order of multi-column pages, the layout of
+  tables, indentation of code, formulas, and OCR.
+- `I17` A file that was converted but may not have been read well MUST be named in the
+  report as a notice, with a reason and a detail; a notice holds nothing back. For a PDF:
+  `pages_without_text` (a tenth of its pages or more have no text), `little_text` (under
+  200 characters a page over three or more pages), `garbled_text` (more than 1 character
+  in 100 could not be read), `spaced_letters` (more than 4 words in 10 are single
+  letters).
+
+- `I18` A source with format `stackexchange` is a Stack Exchange data dump: a folder
+  holding `Posts.xml`, or that file. No other file of the dump is read. Each question
+  that has an answer scoring `min_score` (default 1) or more gives one record: the
+  accepted answer if it scores that, else the best scored, the earlier of equals. The
+  user's turn is the question's title, a blank line, and its body. With
+  `records: conversations` (the default) the answer is the assistant's turn; with
+  `records: preferences` it is `chosen`, and `rejected` is the lowest scored other answer
+  that scores `rejected_score` (0) or less and at least `gap` (3) less than the chosen
+  one, and a question with no such answer is left out. Closed questions are left out
+  unless `closed`; `tags` keeps only questions with one of them (both ways a dump writes
+  tags are read). `part: training | held_out` divides the questions into two parts with
+  none in common: one in every `held_out_every` (100), by its number, is held out. Post
+  bodies are HTML and MUST be written as text in which a `<pre>` block keeps every
+  character, fenced, with its language where the markup names one. The file MUST be read
+  without holding it in memory, and entity declarations are refused as in `I12`. The two
+  posts a dump adds that are not on the site (ids 1000000001 and 1000000010) are never
+  used. Each record carries `source.item`: its question and answer numbers.
+- `I19` A source with format `gutenberg` is a folder of Project Gutenberg texts, one
+  `.txt` file a book. The record is the text between the `*** START OF THE (or THIS)
+  PROJECT GUTENBERG EBOOK` line and the `*** END OF` line, without the paragraphs among
+  the first and last five that credit transcribers or name Project Gutenberg. A file
+  with no START line is rejected with `no_gutenberg_markers`; a book whose header says
+  it is copyrighted is rejected with `copyrighted`. The book's number is the first
+  number in its file's name; `pg_catalog.csv`, in the folder or named by `catalog`,
+  gives its title and language, and its header gives them for a book the catalogue does
+  not list. `language` keeps books wholly in the languages named; `min_chars` (500)
+  leaves out shorter books; unless `unwrap` is off, a paragraph whose lines were wrapped
+  to a width becomes one line, and indented lines and verse are kept. Each record
+  carries `source.item`: `pg:<number>` and the title.
+- `I20` A source with format `docs` is a folder of checkouts of Git repositories. Only
+  `.md`, `.markdown`, `.rst`, `.sgml` and `.txt` files are read, each by the extractor
+  of its suffix; licence texts and build files are left out, and so are files shorter
+  than `min_chars` (100). Markdown, reStructuredText and plain text are kept as written.
+  DocBook SGML is written as its page reads: tags and comments dropped, paragraphs
+  re-flowed, and program listings, screens and synopses kept line for line, fenced.
+  `source.path` starts at the folder given, so it begins with the repository's folder.
+
+The options a collection was converted with are in the lineage of every shard that holds
+its records, and so in the manifest id (`I2`); a file named by an option is recorded by
+its hash, never its path.
+
+A file that yields no record gets exactly one whole-file rejection, unless it was passed
+over, which is what makes `I1` checkable.
 
 Planned, not implemented: near-duplicate removal, PII and secret scanning,
 language identification, table extraction.

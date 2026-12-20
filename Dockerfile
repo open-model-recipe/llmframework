@@ -22,10 +22,13 @@ RUN apt-get update \
 ARG TORCH=""
 RUN if [ -n "$TORCH" ]; then pip install --no-cache-dir $TORCH; fi
 
-COPY pyproject.toml README.md LICENSE /opt/llmframework/
+COPY pyproject.toml README.md LICENSE install.py /opt/llmframework/
 COPY src /opt/llmframework/src
 COPY scripts /opt/llmframework/scripts
-RUN pip install --no-cache-dir "/opt/llmframework[formats]"
+# The same installation as on a machine of your own, and the same check: the build fails
+# if anything a command needs is missing.
+ENV PIP_NO_CACHE_DIR=1
+RUN python /opt/llmframework/install.py
 
 WORKDIR /work
 ENTRYPOINT ["llmframework"]

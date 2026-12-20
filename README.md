@@ -14,9 +14,13 @@ promoted if it passes the gates the recipe sets.
 What works today, and where it has been run:
 
 - **Raw data conversion**: text, Markdown, HTML, XML, Word, PDF, JSON, CSV and Excel into
-  training data, with one command.
-- **Recipes**: validated before any compute is spent; several stages, each with its own
-  data if needed.
+  training data, with one command. Books and other long documents are split into records
+  that fit a stage's context, and PDF text is cleaned of headers, footers and hyphenation.
+  Three collections have a converter of their own: a Stack Exchange data dump (questions
+  and answers), Project Gutenberg books, and the documentation of Git repositories.
+- **One install command** that brings in everything and checks it, GPU included.
+- **Recipes**: written for you from your data and model by one command, and validated
+  before any compute is spent; several stages, each with its own data if needed.
 - **Estimates** of VRAM and GPU-hours, checked against measurements on a CUDA GPU.
 - **Training** with one command: rollback on a loss spike, exact resume, a tamper-evident
   run record and promotion gates. Run on a CPU and on a CUDA GPU.
@@ -26,13 +30,16 @@ What works today, and where it has been run:
   LLaMA-Factory backend adds QLoRA, DPO, KTO and reward models.
 
 Not there yet: a command for estimating (it is run from Python), training on more than one
-GPU, and PPO. Every run so far has used a small model on one device; MoE has run on a CPU
+GPU, and PPO. Every run so far has been a test run, with a test-sized model on one device; MoE has run on a CPU
 only, and the LLaMA-Factory backend against the real engine on a CPU only. The container
-image is new and has not been built by the project's tests.
+image is new and has not been built by the project's tests. The converters for
+collections have been run on small samples made for the tests, not yet on a whole
+Stack Overflow dump or a whole Gutenberg library. `install.py` has installed a fresh
+Python on Windows; the image it now builds has not been built.
 
 | Read | For |
 |---|---|
-| this page | installing, the four commands, choosing what to train |
+| this page | installing, the commands, choosing what to train |
 | [docs/WALKTHROUGHS.md](docs/WALKTHROUGHS.md) | **a complete example, commands and recipe, for each way of training** |
 | [docs/SPEC.md](docs/SPEC.md) | the rules, each with an ID that a test enforces |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | how the code is laid out and how a training backend plugs in |
@@ -40,22 +47,41 @@ image is new and has not been built by the project's tests.
 
 ## Install
 
-There are two ways. The commands are the same in both.
+Install once, then every task is one command. There are two ways, and the commands that
+follow are the same in both. You need a clone of this repository either way.
 
-**On your own machine.** Python 3.11 or newer. From a clone of this repository:
+**On your own machine** (Windows or Linux), with Python 3.11 or newer:
 
 ```
-python -m pip install -e ".[dev]"
+python install.py
 ```
 
-This installs the project, the readers for PDF and Excel files, the test tools, and the
-training libraries (LLaMA-Factory and, through it, PyTorch, `transformers` and PEFT): a
-download of about 2 GB. On Windows `pip` installs a PyTorch that cannot use a GPU; see
-[If it does not run](#if-it-does-not-run) before training on one. A command is then typed
-as `python -m llmframework <command>`, from your project folder.
+This installs everything a command needs into the Python that runs it: the project, the
+training libraries (LLaMA-Factory and, through it, PyTorch, `transformers` and PEFT), the
+readers for PDF and Excel files, PyYAML and the test tools. It is a download of about
+2 GB, shown as it goes. It ends by checking each part, and whether PyTorch can use your
+GPU, and says `Ready` when every command can run:
 
-**In a container**, with nothing installed but Docker. This is the simplest way to use a
-GPU on Windows. Build the image once, from a clone of this repository:
+```
+Installed with this Python:
+  llmframework   0.1.0
+  PyTorch        2.14.1+cu126
+  ...
+GPU: NVIDIA GeForce GTX 1080 Ti. PyTorch can train on it.
+
+Ready. Commands are typed as:  python -m llmframework <command>   (convert, recipe, train, describe)
+```
+
+| Option | Use it when |
+|---|---|
+| `--older-gpu` | The card is a GTX 10-series or earlier, which current PyTorch no longer supports |
+| `--torch "..."` | The check says PyTorch cannot use your GPU: give the build [pytorch.org](https://pytorch.org/get-started/locally/) names for your card, as you would give it to `pip`. On Windows `pip` installs a build with no GPU support unless told otherwise |
+| `--check` | You only want the check, with nothing installed |
+
+A command is then typed as `python -m llmframework <command>`, from your project folder.
+
+**In a container**, with nothing installed but Docker. Building the image is the
+installation, and it runs the same script and the same check:
 
 ```
 docker build -t llmframework .
@@ -68,8 +94,8 @@ A command is then typed as below, from your project folder, which the container 
 docker run --rm --gpus all -v ${PWD}:/work llmframework <command>
 ```
 
-Leave out `--gpus all` on a machine with no NVIDIA GPU. A graphics card too old for
-current PyTorch (GTX 10-series and earlier) needs the image built with an older one:
+Leave out `--gpus all` on a machine with no NVIDIA GPU. For a GTX 10-series or earlier
+card, build the image with the older PyTorch:
 
 ```
 docker build -t llmframework --build-arg TORCH="torch==2.14.1 torchvision torchaudio --index-url https://download.pytorch.org/whl/cu126" .
@@ -79,9 +105,12 @@ This page writes commands the first way. In a container, replace `python -m llmf
 with `docker run --rm --gpus all -v ${PWD}:/work llmframework`. Paths in a command are
 relative to your project folder.
 
+So far the project has been run on Windows, and on Linux inside a container. Both are
+meant to work; Linux outside a container has not been tried yet.
+
 ## Quick start: from raw files to a trained model
 
-Four commands and one file. This example adapts a model to a folder of documents; for
+Three commands. This example adapts a model to a folder of documents; for
 conversations, preferences, training from scratch and MoE, the same steps with a different
 recipe are in [docs/WALKTHROUGHS.md](docs/WALKTHROUGHS.md).
 
@@ -95,10 +124,10 @@ my-project/
   raw/            your files, in any folders you like: never changed by the tool
   raw-held-out/   a small set of files kept aside to judge the result
   checkpoints/base-model/     the model to adapt
-  recipe.yaml     written by you in step 3
   data/           written by step 1
   eval/           written by step 1
-  runs/           written by step 4
+  recipe.yaml     written by step 2
+  runs/           written by step 3
 ```
 
 ### 1. Convert the raw files
@@ -118,7 +147,7 @@ licence of those files (an SPDX identifier such as `Apache-2.0`, `MIT` or `CC-BY
 quarantined, and are never trained on.
 
 The command prints what it converted, every file or record it rejected and why, and the
-**manifest id**: the fingerprint of the converted data, which the recipe names in step 3.
+**manifest id**: the fingerprint of the converted data, which the recipe names.
 
 ```
 Converted 212 of 214 files into 5310 records.
@@ -130,69 +159,96 @@ Manifest id (a recipe pins it as data.manifest, in quotes):
 
 **The command is the same whatever you train.** What differs is what is in your files:
 plain text for a `pretrain` stage, conversations for `sft`, and so on
-([Raw data in detail](#raw-data-in-detail)). JSON, CSV and Excel files need to say where
-the text is unless the field is called `text` (`--map text=description`), and JSON written
-for another tool is read by naming its layout (`--format alpaca`, `sharegpt` or `openai`).
-`--help` lists every option.
+([Raw data in detail](#raw-data-in-detail)). Books and other long documents are split into
+records that fit a stage's context
+([Books and other long documents](#books-and-other-long-documents)). JSON, CSV and Excel
+files need to say where the text is unless the field is called `text`
+(`--map text=description`), and JSON written for another tool is read by naming the layout
+it is already in (`--format alpaca`, `sharegpt` or `openai`). `--help` lists every option.
 
-### 2. Get the values the recipe needs for the model
+### 2. Write the recipe
 
 ```
-python -m llmframework describe checkpoints/base-model --name my-org/base-model
+python -m llmframework recipe --data data --eval eval --checkpoint my-org/base-model=checkpoints/base-model
 ```
 
-This prints the `init` block of a recipe for that model: its revision and tokenizer hash.
-`--name` is what the recipe will call the model. To train from scratch instead, describe a
-`tokenizer.json`.
+A recipe says what to train, on what, and what the result must pass. This command writes
+it, as `recipe.yaml`, from what you already have:
 
-### 3. Write the recipe
+- **A stage for each `--data` folder**, chosen by what the folder holds: text gives a
+  `pretrain` stage, conversations `sft`, preferences `dpo`, ratings `kto`. With several
+  folders the stages are put in that order, whatever order you name them in.
+- **The values a recipe pins**, read from the folders so that nothing is copied by hand:
+  the manifest id of each dataset, the model's revision and tokenizer hash, and the
+  licences of the data and of the model.
+- `--checkpoint` is the model to adapt, as `NAME=FOLDER`: the name is what the recipe
+  calls it. `--eval` is not part of the recipe; it is only used to print the next command.
 
-Save as `recipe.yaml`, with the manifest id from step 1 and the values from step 2:
+It prints the stages it chose and the `train` command to type next. What it wrote:
 
 ```yaml
-# recipe.yaml
+# recipe.yaml, written by `llmframework recipe` for the data and the model named on its command line.
+# Change anything you like: `train` checks the whole recipe before it trains.
 spec: 1
-name: my-first-model
+name: base-model-tuned
 init:
   mode: base
   checkpoint: my-org/base-model
-  revision: "<revision printed by describe>"
-  tokenizer_sha256: "<tokenizer_sha256 printed by describe>"
+  revision: "<the model's revision>"
+  tokenizer_sha256: "<the hash of its tokenizer>"
 data:
-  manifest: "<manifest id printed by convert>"
-  licenses: [CC-BY-4.0, Apache-2.0]  # your data's licence, and the model's own
-budget: {max_gpu_hours: 2}           # the run stops when this is spent
+  manifest: "<the manifest id of data>"
+  licenses: [CC-BY-4.0, Apache-2.0]
+budget: {max_gpu_hours: 24}
 abort: {loss_spike_factor: 3.0, on_nan: rollback}
 stages:
-  - name: adapt
-    kind: pretrain                   # pretrain: plain text. sft: conversations
-    method: lora                     # lora, qlora or full
-    max_seq_len: 512                 # tokens per example; longer ones are cut
-    params: {batch_size: 8, epochs: 1, checkpoint_every: 100, learning_rate: 2.0e-4}
-    exit_gate:                       # what the result must pass to be promoted
+  - name: pretrain
+    kind: pretrain
+    method: lora
+    max_seq_len: 1024
+    params: {batch_size: 4, epochs: 1, checkpoint_every: 332, learning_rate: 0.0001}
+    exit_gate:
       - {metric: eval_loss, higher_is_better: false, max_regression: 0.0}
 ```
 
-The model's own licence is read from its model card (the `license:` line at the top of
-the `README.md` in its folder) and must be on the `licenses` list.
+The choices that are yours are options of the command:
+
+| Option | Default | Chooses |
+|---|---|---|
+| `--method` | `lora` | `lora`, `qlora` (least memory, needs a GPU) or `full` ([The training methods](#the-training-methods)) |
+| `--max-seq-len` | 1024, or what the model can read if that is less | Tokens per example; longer ones are cut |
+| `--batch-size` | 4 | Examples in a step. Preference stages use half |
+| `--max-gpu-hours` | 24 | The budget: the run stops when it is spent |
+| `--name` | the model's name with `-tuned` | The recipe's name, and the run's folder |
+| `--tokenizer FILE` | | In place of `--checkpoint`: train a new model from scratch, with that tokenizer. `--d-model`, `--n-layers` and `--n-heads` are its size |
+| `--moe N` | | A mixture-of-experts model with N experts: a new one, or the checkpoint converted to one |
+| `--out` | `recipe.yaml` | The file to write. An existing file is never written over |
+
+Everything else is in the file, which is an ordinary recipe: edit it freely
+([Recipes in detail](#recipes-in-detail)). The model's own licence is read from its model
+card (the `license:` line at the top of the `README.md` in its folder); the command says so
+if there is none. To see a model's values without writing a recipe, use the `describe`
+command.
+
+### 3. Train
 
 ### 4. Train
 
 ```
-python -m llmframework train recipe.yaml --data data --eval eval --out runs/my-first-model --checkpoint my-org/base-model=checkpoints/base-model
+python -m llmframework train recipe.yaml --data data --eval eval --out runs/base-model-tuned --checkpoint my-org/base-model=checkpoints/base-model
 ```
 
-`--checkpoint` says where the model the recipe names is. The command first prints which
+This is the line step 2 printed. `--checkpoint` says where the model the recipe names is. The command first prints which
 backend will train each stage, then trains, and ends with the result:
 
 ```
-Recipe my-first-model: 1 stage(s), written to runs/my-first-model
-  adapt: pretrain, lora, on LLaMA-Factory, starting from the recipe's checkpoint
+Recipe base-model-tuned: 1 stage(s), written to runs/base-model-tuned
+  pretrain: pretrain, lora, on LLaMA-Factory, starting from the recipe's checkpoint
 
-adapt: promoted after 664 steps, 0 rollback(s), 0.41 device-hours
+pretrain: promoted after 1328 steps, 0 rollback(s), 0.83 device-hours
   eval_loss: 2.913 at the start, 2.208 now
 
-Done. The model is in runs/my-first-model/01-adapt/export
+Done. The model is in runs/base-model-tuned/01-pretrain/export
 ```
 
 Before any compute is spent, the run checks the recipe against the tokenizer, the model,
@@ -204,8 +260,8 @@ point on the held-out set and is `promoted` only if it passes the stage's exit g
 What it writes:
 
 ```
-runs/my-first-model/
-  01-adapt/
+runs/base-model-tuned/
+  01-pretrain/
     record.jsonl    everything that happened, each entry chained to the one before
     config/         the settings the backend actually ran with
     checkpoints/    saved during training
@@ -257,6 +313,37 @@ ORPO and SimPO are variants of `dpo`: set `params.pref_loss` to `orpo` or `simpo
 not available (LLaMA-Factory 0.9.5 cannot run it with the libraries it installs). The spec
 also names `distillation`, `constitutional_rlaif`, `honesty_calibration`, `agentic_rl` and
 `context_extension`; recipes check their rules, but no backend trains them yet.
+
+### From the data you have to the stages
+
+Sort your data by what it is, not by where it came from. Each kind feeds one stage, and
+the stages run in this order:
+
+| Order | Your data | Examples | Convert with | Gives | Stage |
+|---|---|---|---|---|---|
+| first | Books and other long-form text | Project Gutenberg, PDFs, Word files, web pages | `--format gutenberg` for Gutenberg; nothing extra for the rest | text records, split to fit | `pretrain` |
+| first | Reference material | The documentation of Git repositories, manuals, API references | `--format docs` for repositories; nothing extra for the rest | text records, split to fit | `pretrain`, with the books or as a stage of its own after them |
+| second | Questions with a good answer | A Stack Exchange data dump, support tickets | `--format stackexchange` | conversations | `sft` |
+| third | Questions with a better and a worse answer | The same dump: a well voted answer against a poorly voted one | `--format stackexchange --set records=preferences` | preferences | `dpo` |
+| third | Answers marked good or bad | Thumbs-up and thumbs-down logs | nothing extra | feedback | `kto` |
+
+Why this order for such a mix: the books and documentation give the model the knowledge
+(`pretrain`); the questions and answers then teach it to use that knowledge to answer
+(`sft`), which it could not do well without the knowledge; and the votes, last, steer it
+towards the kind of answer people rated higher (`dpo`). General text goes before
+specialist text when they are separate stages, so the specialist material is what the
+model saw most recently.
+
+Each row is a separate conversion into its own folder, and each stage names its folder's
+manifest id. A question-and-answer site therefore gives two datasets from the same
+export: conversations for `sft`, and preference pairs for `dpo`. Documents alone give
+only text: turning them into questions and answers needs a model to write them, which
+this tool does not do yet.
+
+[Collections with a converter of their own](#collections-with-a-converter-of-their-own)
+has the commands for each, and
+[walkthrough 8](docs/WALKTHROUGHS.md#8-books-documentation-and-a-question-and-answer-site)
+is the whole of it, from the downloads to the trained model.
 
 ### The training methods
 
@@ -331,53 +418,267 @@ Each has a complete walkthrough, commands and recipe, in
 | Conversations, and thumbs-up or thumbs-down ratings | `sft`, then `kto` | 4 |
 | A lot of text, and no model | `pretrain` (`full`) from scratch, then `sft` | 5, 6 for MoE |
 | A dense model you want as MoE | convert it and train with `full`, then `sft` (`lora`) | 7 |
+| Books, documentation and a Stack Exchange dump | `pretrain`, then `sft`, then `dpo` | 8 |
 
 ## Raw data in detail
 
-| Format | Suffixes | Becomes | Needs |
+### What can be converted
+
+| Your files | Suffixes | Become | Need |
 |---|---|---|---|
-| Plain text, Markdown | `.txt` `.text` `.md` `.markdown` | one record per file | |
-| HTML | `.html` `.htm` | one record: visible text, no scripts, styles or navigation | |
-| XML | `.xml` | one record per file, or per element named in a mapping | |
-| Word | `.docx` | one record: body paragraphs and table cells | |
-| PDF | `.pdf` | one record; scanned PDFs are rejected as `needs_ocr` | `pypdf` |
-| JSON, JSON Lines | `.json` `.jsonl` `.ndjson` | one record per object | a `text` or `messages` field, a mapping, or a named layout |
+| Plain text, Markdown, reStructuredText | `.txt` `.text` `.md` `.markdown` `.rst` | text records, as written | |
+| DocBook SGML | `.sgml` | text records: the text without its tags, listings kept as code | |
+| HTML | `.html` `.htm` | text records: the visible text, no scripts, styles or navigation | |
+| Word | `.docx` | text records: body paragraphs and table cells | |
+| PDF | `.pdf` | text records: the text of the pages, without running headers, footers and page numbers | `pypdf` |
+| XML | `.xml` | text records: one per file, or per element named in a mapping | |
+| JSON, JSON Lines | `.json` `.jsonl` `.ndjson` | one record per object, of any kind | a `text` or `messages` field, a mapping, or a named layout |
 | CSV, TSV | `.csv` `.tsv` | one record per row | a `text` column, a mapping, or the Alpaca layout |
 | Excel | `.xlsx` `.xlsm` `.xls` | one record per row, sheet by sheet | `openpyxl` / `xlrd`, and a `text` column or a mapping |
+
+Documents (the first six rows) become **text records**, which train a `pretrain` stage:
+the model learns what the documents say. They do not become questions and answers; for an
+`sft` stage you need conversations, which come from JSON, CSV or Excel files, or from a
+Stack Exchange data dump ([below](#collections-with-a-converter-of-their-own)).
+
+A folder is read whole, except what is inside a folder whose name begins with a dot
+(`.git`, `.github`).
 
 Licences are SPDX identifiers (`Apache-2.0`, `CC-BY-4.0`, ...) or `LicenseRef-<name>`; a
 source with no licence is kept but quarantined, and a misspelt one is an error. Files with
 different licences are never mixed in one shard.
 
-Legacy binary Word files (`.doc`) are not read: they are rejected as `needs_conversion`, so
-save them as `.docx` first. Scanned PDFs need OCR, which the tool does not do. Anything a
-file cannot give is reported with a reason; nothing is dropped silently.
+Not read: legacy binary Word files (`.doc`; save them as `.docx`), and scanned PDFs, which
+need OCR. Each is rejected with a reason; nothing is dropped silently.
 
-A record holds one of four kinds of content, and each kind of training stage takes one:
+### Books and other long documents
 
-| Kind | Fields | Trains |
+A training stage cuts each record to its context length (`max_seq_len`), so a book kept
+as one record would lose everything after its first page. `convert` therefore splits any
+text longer than `--max-chars` characters (default 3000) into several records:
+
+- A record ends at a blank line where it can, then at the end of a paragraph, then of a
+  sentence. No text is dropped, repeated or reworded, and a heading stays with the text
+  under it.
+- The records of one document are of similar size, and each says where it came from
+  (`part` 3 of `parts` 41 of `handbook.pdf`).
+- Conversations are never split.
+
+**Choosing the size:** about 3 characters for each token of the `max_seq_len` you will
+train at. The default suits `max_seq_len: 1024`; for 512 use `--max-chars 1500`, for 4096
+use `--max-chars 12000`. `convert` prints the size of the longest record, and `train`
+tells you before it starts if a stage would still cut records.
+
+```
+python -m llmframework convert raw/books --license CC-BY-4.0 --out data --max-chars 6000
+```
+
+### What PDFs lose, and what is fixed
+
+A PDF stores pages, not a text. Three things the page layout adds are undone:
+
+- Running headers, footers and page numbers are removed: a line at the top or bottom of
+  a page that repeats, page number aside, on the pages around it. A heading that comes
+  once a chapter is kept.
+- A word hyphenated at the end of a line is joined again.
+- A page that ends in the middle of a sentence runs on into the next.
+
+What is not fixed, because it cannot be done reliably from the text alone:
+
+| In the PDF | In the records |
+|---|---|
+| Ordinary prose in one column | Reads well. Lines are as long as they were on the page |
+| Two columns | The order of the text can be wrong |
+| Tables | The cells, without their layout |
+| Code | Usually without its indentation |
+| Formulas, figures | Lost or garbled |
+| Scanned pages | No text: a wholly scanned PDF is rejected as `needs_ocr` |
+
+So books of prose convert well, and technical manuals with many tables or code listings
+less so. `convert` names the files that look badly read, under "Check these files":
+
+| Notice | Meaning |
+|---|---|
+| `pages_without_text` | A tenth of the pages or more have no text: scans or pictures |
+| `little_text` | Under 200 characters a page: slides, or mostly pictures |
+| `garbled_text` | Characters that could not be read: the PDF's fonts do not say what they are |
+| `spaced_letters` | The text was read one letter at a time |
+
+A file with a notice is still converted. Look at it, and leave it out if it is bad.
+
+### Collections with a converter of their own
+
+A file's type says how to read it, not what it is. Three collections need more than
+that, and each has a converter, chosen with `--format` and adjusted with
+`--set NAME=VALUE` (repeat it for more than one).
+
+What an option leaves out is counted and printed under "Left out", by reason. It is not
+an error: nothing is wrong with a closed question or a French book.
+
+#### Stack Overflow and other Stack Exchange sites
+
+The data dump of a site is one archive holding `Posts.xml`, `Users.xml`, `Votes.xml` and
+others. Only `Posts.xml` is read: it holds every question and answer, each answer with
+its score and the question it belongs to. Unpack it (with 7-Zip, for a `.7z` archive)
+and give the folder, or the file itself.
+
+Conversations, for an `sft` stage: each question (its title, then its body) with one
+answer, the one the asker accepted or else the one with the highest score.
+
+```
+python -m llmframework convert raw/stackoverflow.com --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --out data/answers
+```
+
+Preferences, for a `dpo` stage: the same question and answer, with a poorly voted answer
+to the same question as the worse reply. Questions that have no such answer are left out.
+
+```
+python -m llmframework convert raw/stackoverflow.com --format stackexchange --license CC-BY-SA-4.0 --set records=preferences --out data/votes
+```
+
+| `--set` | Default | Means |
 |---|---|---|
-| text | `text` | `pretrain` |
-| conversation | `messages` of `{role, content}` | `sft` |
-| preference | `messages` ending with the user's turn, plus `chosen` and `rejected` replies | `dpo`, `reward_model` |
-| feedback | `messages` ending with the assistant's turn, plus `label` (true: wanted) | `kto` |
+| `records=` | `conversations` | `conversations` or `preferences` |
+| `min_score=` | `1` | The least score of the answer that is used. An accepted answer below it gives way to a better scored one |
+| `tags=` | every question | Only questions with one of these tags: `tags=python,pandas` |
+| `closed=` | `no` | `yes` also uses closed questions |
+| `rejected_score=` | `0` | Preferences: the highest score the worse answer may have |
+| `gap=` | `3` | Preferences: how far below the better answer's score it must be |
+| `part=` | `all` | `training` or `held_out`: the questions divide into two parts that share none, so a model is judged on questions it was not trained on. Convert once with each, into two folders |
+| `held_out_every=` | `100` | One question in this many is in the held-out part |
 
-JSON and JSON Lines written for other tools are read by naming the layout:
-`format="alpaca"` (`instruction`, `input`, `output`, `system`, `history`), `"sharegpt"`
-(`conversations` of `{from, value}`) or `"openai"` (`messages`). Each may carry `chosen`
-and `rejected`, or `label`, and a mapping renames a layout's fields. A layout is never
-guessed, and a record that states half a preference is rejected, not read as a
-conversation.
+Good to know:
 
-Sources that differ in licence, layout or field names go in one JSON file, with paths
-relative to that file:
+- Posts are HTML in the dump. They are written as plain text laid out like Markdown:
+  code blocks keep every space and line and are fenced, with their language where the
+  post names it; links keep their words and lose their addresses; pictures are left out.
+- Each record says which posts it came from (`question 11227809, answer 11227902`).
+  Their pages are `https://stackoverflow.com/q/<question>` and `/a/<answer>`, which is
+  what the licence's attribution asks for.
+- Posts are licensed CC BY-SA 4.0, 3.0 or 2.5, by the date they were written; the
+  converter records the one licence you give for the whole dump.
+- Stack Overflow's own dump is very large (tens of millions of posts). The file is read
+  twice, a little at a time, and never held in memory; the conversion prints how far it
+  is. It needs free disk space for its working file in the system's temporary folder: a
+  few gigabytes for Stack Overflow itself. `tags` and a higher `min_score` are how
+  to get a set of a size you can train on.
+- **Check the terms you downloaded it under.** The content is Creative Commons, but
+  Stack Overflow's download page currently asks you to confirm the file is for projects
+  that do not include training a language model, and to contact them about that use. This
+  tool cannot check that for you.
+
+#### Project Gutenberg
+
+Give the folder the texts were unpacked into (`txt-files.tar` unpacks to one `.txt` file
+a book, in numbered folders). If `pg_catalog.csv` is in that folder it is used for each
+book's title and language, by the number in the file's name.
+
+```
+python -m llmframework convert raw/gutenberg --format gutenberg --license LicenseRef-public-domain --set language=en --out data/books
+```
+
+Each book is written without what Project Gutenberg adds to its file: everything before
+the `*** START OF THE PROJECT GUTENBERG EBOOK` line and from the `*** END OF` line on (the
+licence), and the lines at either end that credit the transcribers or name Project
+Gutenberg. Its paragraphs, typed with a line break every seventy characters, become
+running text; verse and anything indented keep their lines.
+
+| `--set` | Default | Means |
+|---|---|---|
+| `language=` | every book | Only books wholly in these languages, by the catalogue's code: `language=en` or `language=en,fr` |
+| `min_chars=` | `500` | Shorter books are left out |
+| `unwrap=` | `yes` | `no` keeps every line break as typed |
+| `catalog=` | `pg_catalog.csv` in the folder | The catalogue file, when it is somewhere else |
+
+A file with no START line is rejected (`no_gutenberg_markers`), and so is a book whose
+header says it is copyrighted (`copyrighted`): Project Gutenberg hosts some works that
+are still in copyright. The rest are in the public domain in the United States, which is
+not every country: check the law where you are. `LicenseRef-public-domain` is a name of
+your choosing, which the recipe must then allow in its `licenses`.
+
+#### The documentation of Git repositories
+
+Clone each repository into one folder, a folder for each. Only the documentation is
+needed, so a sparse checkout of the folder that holds it is enough and much smaller:
+
+```
+git clone --depth 1 --filter=blob:none --sparse https://github.com/postgres/postgres.git raw/source_docs/postgres
+git -C raw/source_docs/postgres sparse-checkout set doc
+git clone --depth 1 --filter=blob:none --sparse https://github.com/django/django.git raw/source_docs/django
+git -C raw/source_docs/django sparse-checkout set docs
+```
+
+Then one command converts them all:
+
+```
+python -m llmframework convert raw/source_docs --format docs --license LicenseRef-project-docs --out data/docs
+```
+
+Markdown (`.md`, `.markdown`), reStructuredText (`.rst`), DocBook SGML (`.sgml`) and
+plain text (`.txt`) files are read, and nothing else: no source code. Markdown and
+reStructuredText are kept exactly as written, blank lines and the indentation of code
+included, because that is how a model will be asked to write them. SGML is written as
+the page reads: tags dropped, paragraphs re-flowed, program listings kept as code.
+Nothing under `.git` is read, and licence texts and build files (`LICENSE`,
+`requirements.txt`, `CMakeLists.txt`) are left out. Each record's path starts with the
+repository's folder (`postgres/doc/src/sgml/mvcc.sgml`).
+
+| `--set` | Default | Means |
+|---|---|---|
+| `min_chars=` | `100` | Shorter files are left out: stubs and empty indexes |
+
+Every project has its own licence. To record each, list the repositories in a
+[sources file](#several-sources-with-different-licences-or-layouts), one entry for each
+with its `license` and `"format": "docs"`.
+
+### The four kinds of record
+
+Whatever the input, what is written is one of four kinds of record, and each kind of
+training stage reads one. In a `.jsonl` file of your own, a line of each kind looks like:
+
+| Kind | Read by | A line |
+|---|---|---|
+| text | `pretrain` | `{"text": "Any text at all."}` |
+| conversation | `sft` | `{"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]}` |
+| preference | `dpo`, `reward_model` | `{"messages": [{"role": "user", "content": "Hi"}], "chosen": "Hello, how can I help?", "rejected": "What?"}` |
+| feedback | `kto` | `{"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}], "label": true}` |
+
+A preference is a prompt with a better (`chosen`) and a worse (`rejected`) reply. Feedback
+is a conversation whose last reply is marked wanted (`true`) or not. A record that states
+half a preference is rejected, not read as a conversation.
+
+If the text is in a field with another name, say which: `--map text=description`.
+
+### Files written for another tool: `--format`
+
+`--format` names what your files **already are**. It says how to read them; what is
+written is always the four kinds above. Besides the three collections, it names the
+layout of JSON files written for another training tool:
+
+| `--format` | The file has |
+|---|---|
+| `alpaca` | `instruction`, `input`, `output`, and optionally `system` and `history` |
+| `sharegpt` | `conversations`, a list of `{"from": ..., "value": ...}` |
+| `openai` | `messages`, a list of `{"role": ..., "content": ...}` |
+
+Each may also carry `chosen` and `rejected`, or `label`. A layout is never guessed.
+
+```
+python -m llmframework convert raw/chats.json --format sharegpt --license MIT --out data
+```
+
+### Several sources with different licences or layouts
+
+Options on the command line apply to every path named. When sources differ, list them in
+a JSON file, one entry for each, and give that file in place of the paths:
 
 ```json
 [
   {"path": "wiki", "license": "CC-BY-SA-4.0"},
   {"path": "handbook.pdf", "license": "CC-BY-4.0"},
   {"path": "chats.json", "license": "MIT", "format": "sharegpt"},
-  {"path": "tickets.csv", "license": "Apache-2.0", "mapping": {"text": "description"}}
+  {"path": "tickets.csv", "license": "Apache-2.0", "mapping": {"text": "description"}},
+  {"path": "gutenberg", "license": "LicenseRef-public-domain", "format": "gutenberg", "options": {"language": ["en"]}}
 ]
 ```
 
@@ -385,7 +686,17 @@ relative to that file:
 python -m llmframework convert --sources raw/sources.json --out data
 ```
 
-The same from Python:
+| Field | Is | The same as |
+|---|---|---|
+| `path` | a file or a folder, relative to the JSON file | a path on the command line |
+| `license` | the licence of those files | `--license` |
+| `format` | what the files already are: a layout or a collection | `--format` |
+| `mapping` | where the content is, when its field has another name | `--map` |
+| `options` | the options of a collection's converter | `--set` |
+
+These are the fields of the list of sources, not of your data.
+
+### From Python
 
 ```python
 from pathlib import Path
@@ -396,14 +707,16 @@ report = convert(
         Source(Path("raw/wiki"), license="CC-BY-SA-4.0"),  # a folder: every file under it
         Source(Path("raw/chats.json"), license="MIT", format="sharegpt"),
         Source(Path("raw/tickets.csv"), license="Apache-2.0", mapping={"text": "description"}),
+        Source(Path("raw/gutenberg"), license="LicenseRef-public-domain", format="gutenberg", options={"language": ["en"]}),
     ],
     Path("data"),
+    max_chars=3000,
 )
-print(report.manifest.id, report.records, report.rejections)
+print(report.manifest.id, report.records, report.rejections, report.notices, report.left_out)
 ```
 
-Converting the same files again gives the same manifest id. The output folder must be new:
-a conversion is never written over an earlier one.
+Converting the same files again with the same options gives the same manifest id. The
+output folder must be new: a conversion is never written over an earlier one.
 
 ## Estimating VRAM and GPU-hours
 
@@ -543,7 +856,8 @@ To check the backend on your own machine:
 python scripts/llamafactory_check.py
 ```
 
-It builds a small model, trains it through the backend with LoRA, full training, LoRA in
+It checks the installation, not your model: it makes a throwaway test model of its own
+(random weights, a few layers), trains it through the backend with LoRA, full training, LoRA in
 bf16 and QLoRA, resumes a run from the engine's checkpoint, restarts one as a rollback
 would, stops one part-way, and trains DPO, KTO and reward-model stages. A case that fails
 is reported and the check goes on (`--only dpo,kto` runs some of them); it downloads
@@ -569,15 +883,16 @@ python scripts/gpu_check.py
 
 It measures shallow copies of a model, extrapolates to the full depth, then measures the
 full depth to see how close the extrapolation was; and it trains, repeats and resumes a
-small model on the GPU. It downloads nothing and prints a JSON report. When PyTorch cannot
+throwaway test model of its own on the GPU. Neither says anything about the size of the
+model you will train: that is set by your recipe, your data and the method. It downloads nothing and prints a JSON report. When PyTorch cannot
 be loaded or cannot use the GPU, it says why and stops.
 
 ### If it does not run
 
 | What you see | Cause | What to do |
 |---|---|---|
-| `pip` fails with a path-length `OSError` (Windows) | The Microsoft Store Python installs into a very long path | Create a virtual environment in a short path and install there: `python -m venv C:\llmvenv`, then use `C:\llmvenv\Scripts\python` |
-| "PyTorch is a CPU-only build" | On Windows `pip install torch` installs the CPU build | Install a CUDA build first, using the command from [pytorch.org](https://pytorch.org/get-started/locally/) (`torch`, `torchvision` and `torchaudio` together), then `pip install -e ".[dev]"` |
+| `pip` fails with a path-length `OSError` (Windows) | The Microsoft Store Python installs into a very long path | Create a virtual environment in a short path and install there: `python -m venv C:\llmvenv`, then `C:\llmvenv\Scripts\python install.py` |
+| "PyTorch is a CPU-only build" | On Windows `pip install torch` installs the CPU build | Install again, naming a CUDA build: `python install.py --torch "..."` with what [pytorch.org](https://pytorch.org/get-started/locally/) gives for your card (`torch`, `torchvision` and `torchaudio` together) |
 | "An Application Control policy has blocked this file" | Windows Smart App Control, or an organisation's policy, blocks PyTorch's library. It applies to administrators too | Use the container image ([Install](#install)), or WSL2. Turning Smart App Control off may not be reversible without reinstalling Windows, so it is not suggested |
 | "built for a newer CUDA version than the NVIDIA driver supports" | The driver is older than the PyTorch build | Update the NVIDIA driver, or install a PyTorch build for an older CUDA version |
 | "this PyTorch build only supports ..." or "no kernel image is available" | Recent PyTorch builds have no code for older cards (GTX 10-series and earlier) | Install a build for an older CUDA version, which still covers them (below); in a container, build the image with it |
@@ -592,13 +907,14 @@ docker run --rm --gpus all --entrypoint python llmframework /opt/llmframework/sc
 The container is removed afterwards, so copy the report from the terminal.
 
 For an older card, build the image with the older PyTorch as [Install](#install) shows, or
-on your own machine install it before the project:
+on your own machine:
 
 ```
-pip install torch==2.14.1 torchvision torchaudio --index-url https://download.pytorch.org/whl/cu126
+python install.py --older-gpu
 ```
 
-`2.14.1` was the newest build for CUDA 12.6 when this was written, and it runs on a GTX
+It installs `torch==2.14.1 torchvision torchaudio` from
+`https://download.pytorch.org/whl/cu126` before the project. `2.14.1` was the newest build for CUDA 12.6 when this was written, and it runs on a GTX
 1080 Ti; the versions on offer are listed at <https://download.pytorch.org/whl/cu126/torch/>.
 `torchvision` and `torchaudio` are named so that the builds matching that PyTorch are
 installed; LLaMA-Factory needs both, and `pip` keeps what is already there.

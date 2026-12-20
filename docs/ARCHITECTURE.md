@@ -41,16 +41,19 @@ Everything else (more backends, more stage kinds, MoE) plugs into the same seams
 ## File layout
 
 ```
+install.py           installs everything a command needs, then checks it (also builds the container image)
 docs/
   SPEC.md            normative spec, with invariant IDs
   WALKTHROUGHS.md    a complete example, commands and recipe, for each way of training
   REVIEW.md          history: what the first draft of the spec left unclear
   ARCHITECTURE.md    this file
 src/llmframework/
-  cli.py             the command line: convert, describe, train; chooses a backend per stage
+  cli.py             the command line: convert, recipe, describe, train; chooses a backend per stage
+  template.py        build(): the recipe for the data and model at hand; to_yaml()
   errors.py          exception hierarchy with stable problem codes
   manifest.py        Shard, Manifest, build / save / load / verify, licence selection
   ingest.py          Source, convert(): raw files → shards + manifest; the four kinds of record
+  corpora.py         converters for collections: a Stack Exchange dump, Project Gutenberg, documentation of repositories
   recipe.py          parse_recipe() static validation; preflight() against the world
   estimate.py        Workload, Hardware, estimate(), recommend()
   census.py          TokenCensus: tokens per shard for one tokenizer, kept beside the manifest
@@ -96,6 +99,9 @@ tests/
   test_run.py                 A1–A3, B1–B8, with a scripted backend
   test_stage_data.py          D7, C7: data per stage, and where a stage starts
   test_moe.py                 S4, S6, P19: mixture-of-experts models and the dense-to-MoE conversion, for real
+  test_ingest_split.py        I15–I17: long documents split, PDF text cleaned, badly read files named
+  test_corpora.py             I18–I20: a Stack Exchange dump, Project Gutenberg texts, the documentation of repositories
+  test_template.py            W1–W5: the recipe command, and install.py
   test_cli.py                 the command line
   test_docs.py                every recipe, command and link in the README and the walkthroughs
   test_reference_backend.py   real training on a CPU (skipped without transformers and PEFT)

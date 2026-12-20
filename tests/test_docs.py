@@ -6,8 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from llmframework import template
 from llmframework.cli import parser
-from llmframework.recipe import parse_recipe
+from llmframework.recipe import CheckpointInfo, TokenizerInfo, parse_recipe
 from llmframework.stages import STAGE_KINDS
 
 README = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
@@ -15,14 +16,30 @@ README = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8"
 
 def test_the_quick_start_recipe_is_a_valid_recipe():
     yaml = pytest.importorskip("yaml")
-    block = re.search(r"```yaml\n(# recipe\.yaml\n.*?)```", README, re.DOTALL).group(1)
+    block = re.search(r"```yaml\n(# recipe\.yaml.*?)```", README, re.DOTALL).group(1)
     # All digits on purpose: quoted, as the README writes them, they stay text in YAML.
-    filled = (block.replace("<revision printed by describe>", "1" * 40)
-              .replace("<tokenizer_sha256 printed by describe>", "2" * 64)
-              .replace("<manifest id printed by convert>", "3" * 64))  # fmt: skip
-    assert "<" not in filled, "every placeholder in the recipe is one the walkthrough explains"
+    filled = (block.replace("<the model's revision>", "1" * 40)
+              .replace("<the hash of its tokenizer>", "2" * 64)
+              .replace("<the manifest id of data>", "3" * 64))  # fmt: skip
+    assert "<" not in filled.split("\n", 2)[2], "every placeholder in the recipe is one the walkthrough explains"
     recipe = parse_recipe(yaml.safe_load(filled))
-    assert recipe.mode == "base" and [stage["name"] for stage in recipe.stages] == ["adapt"]
+    assert recipe.mode == "base" and [stage["name"] for stage in recipe.stages] == ["pretrain"]
+
+
+def test_the_quick_start_recipe_is_the_one_the_recipe_command_writes():
+    """The README shows what `recipe` writes for its example: 5310 text records and the options of its command."""
+    yaml = pytest.importorskip("yaml")
+    block = re.search(r"```yaml\n(# recipe\.yaml.*?)```", README, re.DOTALL).group(1)
+    shown = yaml.safe_load(block)
+    (typed,) = [parser().parse_args(line.split()) for line in re.findall(r"^python -m llmframework (recipe .+)$", README, re.MULTILINE)]
+    data = [template.DataFolder(Path(typed.data[0]), "<the manifest id of data>", "text", 5310, ("CC-BY-4.0",))]
+    checkpoint = CheckpointInfo("my-org/base-model", "<the model's revision>", "<the hash of its tokenizer>", 32000, "dense", "0" * 64,
+                                "apache-2.0", 4096)  # fmt: skip
+    assert typed.checkpoint == "my-org/base-model=checkpoints/base-model"
+    written = template.build(data, checkpoint=checkpoint, name=typed.name, method=typed.method, max_seq_len=typed.max_seq_len,
+                             batch_size=typed.batch_size, max_gpu_hours=typed.max_gpu_hours, validate=False)  # fmt: skip
+    assert shown == written
+    assert template.to_yaml(written).strip() == block.split("\n", 2)[2].strip(), "to the letter"
 
 
 def test_every_command_in_the_readme_is_one_the_tool_has():
@@ -74,8 +91,8 @@ def commands(text: str) -> list[list[str]]:
 
 
 def test_there_is_a_walkthrough_for_each_way_of_training():
-    assert sorted(SECTIONS) == list("1234567")
-    assert len(recipes(WALKTHROUGHS)) == 6, "every walkthrough but the one-line change has a complete recipe"
+    assert sorted(SECTIONS) == list("12345678")
+    assert len(recipes(WALKTHROUGHS)) == 7, "every walkthrough but the one-line change has a complete recipe"
 
 
 @pytest.mark.parametrize("number", sorted(SECTIONS))
@@ -95,12 +112,43 @@ def test_a_walkthrough_converts_what_it_trains_on_and_names_it_in_the_recipe(num
     (train,) = [arguments for arguments in typed if arguments.command == "train"]
     assert len(train.data) == len(train.eval) == len(recipe.manifest_ids)
     assert sorted(converted) == sorted(train.data + train.eval)
-    described = [arguments for arguments in typed if arguments.command == "describe"]
-    assert len(described) == 1
+    (written,) = [arguments for arguments in typed if arguments.command == "recipe"]
+    assert (written.data, written.eval) == (train.data, train.eval), "the train command is the one `recipe` prints"
+    assert train.out == f"runs/{recipe.name}" and written.name == recipe.name
     if recipe.mode == "base":
-        assert train.checkpoint == [f"{recipe.init['checkpoint']}={described[0].path}"] and described[0].name == recipe.init["checkpoint"]
+        assert train.checkpoint == [written.checkpoint] and written.checkpoint.startswith(f"{recipe.init['checkpoint']}=")
     else:
-        assert train.tokenizer == described[0].path and not train.checkpoint
+        assert train.tokenizer == written.tokenizer and not train.checkpoint and not written.checkpoint
+
+
+@pytest.mark.parametrize("number", [number for number in sorted(SECTIONS) if number != "2"])
+def test_the_recipe_a_walkthrough_shows_is_the_one_its_recipe_command_writes(number):
+    """Stage for stage: names, kinds, methods, settings and gates, and the model, budget and guardrails. Only the
+    ids and the number of steps between checkpoints, which depend on the data, are the reader's own."""
+    yaml = pytest.importorskip("yaml")
+    (block,) = re.findall(r"```yaml\n(# recipe.*?)```", SECTIONS[number], re.DOTALL)
+    shown = yaml.safe_load(filled(block))
+    (typed,) = [arguments for arguments in map(parser().parse_args, commands(SECTIONS[number])) if arguments.command == "recipe"]
+    kinds = {"pretrain": "text", "sft": "conversation", "dpo": "preference", "kto": "feedback"}
+    assert len(typed.data) == len(shown["stages"])
+    data = [template.DataFolder(Path(folder), str(index) * 64, kinds[stage["kind"]], 4000, ("MIT",))
+            for index, (folder, stage) in enumerate(zip(typed.data, shown["stages"]))]  # fmt: skip
+    checkpoint = CheckpointInfo("my-org/base-model", "1" * 40, "2" * 64, 32000, "dense", "3" * 64, "apache-2.0", 4096)
+    written = template.build(
+        data, checkpoint=checkpoint if typed.checkpoint else None, tokenizer=None if typed.checkpoint else TokenizerInfo("4" * 64, 32000),
+        name=typed.name, method=typed.method, max_seq_len=typed.max_seq_len, batch_size=typed.batch_size,
+        max_gpu_hours=typed.max_gpu_hours, moe=typed.moe, d_model=typed.d_model, n_layers=typed.n_layers, n_heads=typed.n_heads,
+    )  # fmt: skip
+
+    def comparable(document):
+        stages = [{**{key: value for key, value in stage.items() if key != "data"},
+                   "params": {key: value for key, value in stage["params"].items() if key != "checkpoint_every"}}
+                  for stage in document["stages"]]  # fmt: skip
+        init = {key: value for key, value in document["init"].items() if key not in ("revision", "tokenizer_sha256")}
+        return {"name": document["name"], "init": init, "budget": document["budget"], "abort": document["abort"], "stages": stages}
+
+    assert comparable(shown) == comparable(written)
+    assert [("data" in stage) for stage in shown["stages"]] == [("data" in stage) for stage in written["stages"]]
 
 
 def test_every_stage_of_every_walkthrough_goes_to_a_backend_that_can_run_it():

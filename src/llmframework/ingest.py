@@ -32,14 +32,29 @@ need an optional library (``pip install llmframework[formats]``): PDF (``pypdf``
 Tabular and record formats (JSON, JSONL, CSV, TSV, XLSX, XLS) never guess which field is
 the content: they need a ``text`` field or column, or a mapping that names one (I5, I9).
 Legacy binary ``.doc`` is not read: it is rejected as ``needs_conversion`` (I10).
+
+Some collections need more than their files' format says: a question-and-answer site's
+export is conversations, a library of books has a licence notice in every file. A source
+with ``format="stackexchange" | "gutenberg" | "docs"`` is read by a converter made for it
+(``llmframework.corpora``, I18–I20), with its ``options``.
+
+A training stage cuts a record to its context length, so a book kept as one record would
+lose everything after its first page. A text record longer than ``max_chars`` is therefore
+split into several, at paragraph and sentence ends (I15); each carries its place in
+``source`` as ``part`` and ``parts``. PDF text is cleaned of what the page layout added:
+running headers, footers and page numbers, and words hyphenated at a line end (I16). A
+file that was read but looks badly extracted is named in the report's ``notices`` (I17).
 """
 
 from __future__ import annotations
 
 import csv
+import html
 import html.parser
 import io
+import dataclasses
 import json
+import math
 import os
 import re
 import unicodedata
@@ -62,6 +77,10 @@ from llmframework.manifest import (
 )
 
 MAX_SHARD_BYTES = 256 * 1024**2
+# The longest text record, in characters, before it is split (I15). About 750 tokens of
+# English prose, more for dense technical text: within a context of 1024 tokens.
+DEFAULT_MAX_CHARS = 3000
+SPLITTER_VERSION = "1"
 
 
 @dataclass(frozen=True)
@@ -76,7 +95,12 @@ class Source:
     # canonical fields. "alpaca": instruction, input, output, system, history. "sharegpt":
     # conversations of {from, value}. "openai": messages of {role, content}. Each may also
     # carry chosen and rejected (a preference) or label (feedback).
+    # Or a collection with a converter of its own (``CORPORA``): "stackexchange" (a Stack
+    # Exchange data dump), "gutenberg" (Project Gutenberg texts), "docs" (documentation
+    # source files from Git repositories).
     format: str | None = None
+    # Settings of a collection's converter, e.g. ``{"records": "preferences"}``.
+    options: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -92,12 +116,37 @@ class Rejection:
 
 
 @dataclass(frozen=True)
+class Notice:
+    """A file that was converted but may not have been read well (I17). Nothing is held
+    back because of one: it says which files to look at."""
+
+    source: str  # path of the input file
+    # "pages_without_text" | "little_text" | "garbled_text" | "spaced_letters"
+    reason: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class Tally:
+    """Items a collection's converter left out because of its options: a closed question,
+    a book in another language. Not rejections: nothing was wrong with them."""
+
+    reason: str
+    count: int = 1
+
+
+@dataclass(frozen=True)
 class IngestReport:
     manifest: Manifest
     discovered: int  # input files seen
     converted: int  # input files that produced at least one record
     records: int
     rejections: tuple[Rejection, ...]
+    notices: tuple[Notice, ...] = ()
+    split: int = 0  # text records that were longer than max_chars and became several
+    longest: int = 0  # characters in the longest text record written
+    left_out: Mapping[str, int] = dataclasses.field(default_factory=dict)  # reason → items left out by options
+    passed_over: int = 0  # input files that gave no record because of options, and are not rejections
 
 
 class Reject(Exception):
@@ -105,8 +154,10 @@ class Reject(Exception):
 
 
 # An extractor yields (locator, payload, reason): a payload (the content of a record, in
-# one of the four kinds above) for a record, or a reason code for an item it rejects.
-Item = tuple[str | None, Mapping[str, Any] | None, str | None]
+# one of the four kinds above) for a record, or a reason code for an item it rejects. A
+# ``Notice`` in place of the reason is a remark about the file, not a rejection, and a
+# ``Tally`` counts items left out by the source's options.
+Item = tuple[str | None, Mapping[str, Any] | None, "str | Notice | Tally | None"]
 
 
 @dataclass(frozen=True)
@@ -114,6 +165,9 @@ class Extractor:
     name: str
     version: Callable[[], str]  # called lazily: it may need to import an optional library
     extract: Callable[[Path, Source], Iterator[Item]]
+    # True: each record's locator is kept in its source as ``item``, so that a record made
+    # from part of a file (one question of a million) can be traced and attributed.
+    itemised: bool = False
 
 
 # ------------------------------------------------------------------------ normalisation
@@ -129,6 +183,97 @@ def normalise(text: str) -> str:
     text = _CONTROL.sub("", text)
     text = _TRAILING.sub("\n", text + "\n")
     return _BLANK_RUN.sub("\n\n", text).strip()
+
+
+# ----------------------------------------------------------------------------- splitting
+
+_HEADING = re.compile(r"#{1,6} \S")
+# Where an over-long stretch of text may be divided, best first: a blank line; a line that
+# ends with a sentence (the end of a paragraph, in text that has one paragraph to a line);
+# the end of any sentence; the end of a line; a space. The group is the separator, which
+# is dropped at a division and kept everywhere else, so no text is lost or altered.
+_CLOSE = r"[\"'\u201d\u2019)\]]*"
+_WIDE = r"[\u3002\uff01\uff1f][\u300d\u300f\u201d\u2019\uff09]*"
+_DIVISIONS = (
+    re.compile(r"(\n{2,})"),
+    re.compile(rf"[.!?\u2026]{_CLOSE}(\n)|{_WIDE}(\n)"),
+    re.compile(rf"[.!?]{_CLOSE}(\s+)|{_WIDE}(\s*)"),
+    re.compile(r"(\n)"),
+    re.compile(r"([ \t]+)"),
+)
+
+
+def _atoms(text: str, max_chars: int, level: int = 0, lead: str = "") -> Iterator[tuple[str, str]]:
+    """``text`` as (separator before, unit) pairs with no unit longer than ``max_chars``,
+    each unit as large as the divisions allow."""
+    if len(text) <= max_chars:
+        yield lead, text
+        return
+    if level == len(_DIVISIONS):  # no space in max_chars characters: there is nowhere good to cut
+        for start in range(0, len(text), max_chars):
+            yield (lead if start == 0 else ""), text[start : start + max_chars]
+        return
+    cut = 0
+    for match in _DIVISIONS[level].finditer(text):
+        start, end = match.span(match.lastindex)
+        if start <= cut or end >= len(text):
+            continue
+        yield from _atoms(text[cut:start], max_chars, level + 1, lead)
+        lead, cut = text[start:end], end
+    yield from _atoms(text[cut:], max_chars, level + 1, lead)
+
+
+def _packed(atoms: Sequence[tuple[str, str]], max_chars: int, aim: float) -> list[str]:
+    """``atoms`` joined into pieces of at most ``max_chars``, each as near to ``aim`` as its units allow."""
+    pieces: list[str] = []
+    held: list[tuple[str, str]] = []
+    size = seen = 0  # characters in the piece being filled, and in the text up to here
+
+    def close() -> None:
+        nonlocal held, size
+        carried = []
+        if len(held) > 1 and _HEADING.match(held[-1][1]):
+            carried = [held.pop()]
+        pieces.append(held[0][1] + "".join(lead + unit for lead, unit in held[1:]))
+        held, size = carried, sum(len(unit) for _, unit in carried)
+
+    for lead, unit in atoms:
+        more = len(lead) + len(unit)
+        # A piece ends where the text is nearest to an even share of it, so that what is
+        # left over does not gather into a last piece of a few words.
+        if held and (size + more > max_chars or seen + more / 2 >= aim * (len(pieces) + 1)):
+            close()
+            if held and size + more > max_chars:  # a heading carried over that will not fit with what follows
+                close()
+        size += len(unit) + (len(lead) if held else 0)
+        seen += more
+        held.append((lead, unit))
+    close()
+    if held:
+        close()
+    return pieces
+
+
+def split_text(text: str, max_chars: int) -> list[str]:
+    """``text`` as pieces of at most ``max_chars`` characters, in order (I15).
+
+    A piece ends at a blank line where it can, then at the end of a paragraph, of a
+    sentence, of a line, at a space, and only when a stretch has none of these in the
+    middle of a word. The
+    pieces are of similar size, so a document is not left with a few words as its last
+    piece, and a Markdown heading stays with the text under it. ``max_chars`` of 0 or less
+    never splits. Deterministic: the same text and limit give the same pieces.
+    """
+    if max_chars <= 0 or len(text) <= max_chars:
+        return [text]
+    atoms = list(_atoms(text, max_chars))
+    count = math.ceil(len(text) / max_chars)
+    for _ in range(4):  # more pieces than the sizes alone suggest: share the text between that many
+        pieces = _packed(atoms, max_chars, len(text) / count)
+        if len(pieces) <= count:
+            break
+        count = len(pieces)
+    return [piece for piece in (piece.strip() for piece in pieces) if piece]
 
 
 def _decode(data: bytes) -> str:
@@ -202,7 +347,9 @@ def _html(path: Path, source: Source) -> Iterator[Item]:
     yield None, {"text": "\n".join(line for line in lines if line)}, None
 
 
-FORMATS = ("alpaca", "sharegpt", "openai")
+LAYOUTS = ("alpaca", "sharegpt", "openai")  # how the records of a JSON file or a table are laid out
+CORPORA = ("stackexchange", "gutenberg", "docs")  # collections with a converter of their own
+FORMATS = LAYOUTS + CORPORA
 # The fields each layout reads, by the names ``Source.mapping`` uses for them.
 _FORMAT_FIELDS: Mapping[str | None, tuple[str, ...]] = {
     None: ("text", "messages", "chosen", "rejected", "label"),
@@ -391,6 +538,94 @@ def _pypdf():
     return pypdf
 
 
+_DIGITS = re.compile(r"\d+")
+_ROMAN = re.compile(r"[ivxlcdm]+", re.IGNORECASE)
+_HYPHENS = "-\u2010\u00ad"
+_SENTENCE_END = re.compile(r"[.!?\u3002\uff01\uff1f][\"'\u201d\u2019)\]]*$")
+FURNITURE_LINES = 2  # lines at the top and at the bottom of a page that may be a header or a footer
+FURNITURE_PAGES = 3  # a line is one only if it is there on at least this many pages
+FURNITURE_SHARE = 0.3  # ... and on this share of the pages from its first to its last
+
+
+def _furniture_key(line: str) -> str | None:
+    """What a header, footer or page number has in common from page to page: its words,
+    with the page number taken out."""
+    line = " ".join(line.split())
+    if not line or len(line) > 100:
+        return None
+    if _ROMAN.fullmatch(line):
+        return "#"
+    return _DIGITS.sub("#", line.lower())
+
+
+def clean_pages(pages: Sequence[str]) -> str:
+    """The text of a document from the text of its pages (I16).
+
+    A PDF stores pages, not a text: each has its running header, footer and page number,
+    and words are broken at line ends. Three things are undone, and nothing else is
+    changed:
+
+    - A line among the first or last two of a page is dropped when the same line, page
+      number aside, is there on at least three pages and on at least three in ten of the
+      pages between its first and its last. A running title is that dense; a heading
+      such as "Chapter 4", which has the same shape once in every chapter, is not.
+    - A word hyphenated at the end of a line is joined to its other half when that begins
+      in lower case. A soft hyphen is always removed.
+    - A page that ends in the middle of a sentence is followed by the next without a
+      paragraph break.
+    """
+    layout = [[line for line in normalise(page).split("\n") if line.strip()] for page in pages]
+    seen: dict[tuple[str, str], list[int]] = {}
+    for number, lines in enumerate(layout):
+        zones = {"top": lines[:FURNITURE_LINES], "bottom": lines[max(FURNITURE_LINES, len(lines) - FURNITURE_LINES):]}
+        for zone, candidates in zones.items():
+            for key in {_furniture_key(line) for line in candidates} - {None}:
+                seen.setdefault((zone, key), []).append(number)
+    furniture = {
+        where for where, found in seen.items()
+        if len(found) >= FURNITURE_PAGES and len(found) / (found[-1] - found[0] + 1) >= FURNITURE_SHARE
+    }  # fmt: skip
+
+    text = ""
+    for lines in layout:
+        top = [line for line in lines[:FURNITURE_LINES] if ("top", _furniture_key(line)) not in furniture]
+        rest = lines[FURNITURE_LINES:]
+        edge = max(0, len(rest) - FURNITURE_LINES)
+        bottom = [line for line in rest[edge:] if ("bottom", _furniture_key(line)) not in furniture]
+        kept = top + rest[:edge] + bottom
+        if not kept:
+            continue
+        body = kept[0]
+        for line in kept[1:]:
+            body = _joined(body, line, "\n")
+        text = _joined(text, body, "\n\n" if _SENTENCE_END.search(text) else "\n") if text else body
+    return text.replace("\u00ad", "")
+
+
+def _joined(before: str, after: str, separator: str) -> str:
+    """``before`` and ``after`` with ``separator`` between them, or as one word when
+    ``before`` ends with a word broken by a hyphen."""
+    broken = len(before) > 1 and before[-1] in _HYPHENS and before[-2].isalpha() and after[:1].islower()
+    return before[:-1] + after if broken else before + separator + after
+
+
+def _pdf_notices(pages: Sequence[str], text: str) -> Iterator[Notice]:
+    """What suggests a PDF was not read well (I17)."""
+    empty = sum(1 for page in pages if not page.strip())
+    if empty and empty / len(pages) >= 0.1:
+        yield Notice("", "pages_without_text", f"{empty} of {len(pages)} pages have no text: scanned pages or pictures")
+    filled = len(pages) - empty
+    if filled >= 3 and len(text) / filled < 200:
+        yield Notice("", "little_text", f"about {round(len(text) / filled)} characters a page: slides, or mostly pictures")
+    unreadable = sum(1 for char in text if char == "\ufffd" or unicodedata.category(char) == "Co") + 5 * text.count("(cid:")
+    if text and unreadable / len(text) > 0.01:
+        yield Notice("", "garbled_text", f"{unreadable} characters could not be read: the PDF's fonts do not say what they are")
+    words = text.split()
+    single = sum(1 for word in words if len(word) == 1 and word.isalpha())
+    if len(words) >= 50 and single / len(words) > 0.4:
+        yield Notice("", "spaced_letters", f"{single} of {len(words)} words are single letters: the text was read letter by letter")
+
+
 def _pdf(path: Path, source: Source) -> Iterator[Item]:
     pypdf = _pypdf()
     try:
@@ -404,8 +639,58 @@ def _pdf(path: Path, source: Source) -> Iterator[Item]:
         raise Reject("malformed_pdf") from None
     if not any(pages):
         raise Reject("needs_ocr")  # no text layer: an empty document would be worse than none
-    yield None, {"text": "\n\n".join(page for page in pages if page)}, None
+    text = clean_pages(pages)
+    yield None, {"text": text}, None
+    for notice in _pdf_notices(pages, text):
+        yield None, None, notice
 
+
+# ---- SGML (DocBook documentation sources) --------------------------------------------
+
+_SGML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+_SGML_DECLARATION = re.compile(r"<![^>\[]*(?:\[[^\]]*\])?[^>]*>", re.S)
+_SGML_VERBATIM = re.compile(r"<(programlisting|screen|synopsis|literallayout)\b[^>]*>(.*?)</\1\s*>", re.S | re.I)
+_SGML_CDATA = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
+_SGML_TITLE = re.compile(r"<title\b[^>]*>(.*?)</title\s*>", re.S | re.I)
+_SGML_BLOCK = re.compile(
+    r"</?(?:para|simpara|title|sect\d|section|chapter|appendix|refentry|refsect\d|refsection|refnamediv|refsynopsisdiv|"
+    r"listitem|itemizedlist|orderedlist|variablelist|varlistentry|term|row|entry|table|informaltable|note|tip|warning|"
+    r"caution|important|formalpara|example|blockquote|footnote|step|procedure|simplelist|member|indexterm|abstract|"
+    r"refpurpose|refname|cmdsynopsis|tgroup|thead|tbody)\b[^>]*>", re.I)  # fmt: skip
+_SGML_TAG = re.compile(r"<[^<>]*>")
+_SGML_ENTITY = re.compile(r"&[A-Za-z][\w.-]*;")
+_SGML_TOKEN = "\x00"
+
+
+def sgml_text(markup: str) -> str:
+    """The text of a DocBook SGML source file: what a reader of the built page would
+    read. Paragraphs are separated by blank lines and re-flowed, since the source wraps
+    them where its author's editor did; program listings and screens keep their lines,
+    fenced as code. Tags are dropped, standard entities become their characters, and
+    the others (which include other files) are dropped."""
+    held: list[str] = []
+
+    def keep(match: re.Match) -> str:
+        code = _SGML_CDATA.sub(lambda inner: inner.group(1), match.group(2))
+        code = html.unescape(_SGML_TAG.sub("", code)).strip("\n")
+        fence = "````" if "```" in code else "```"
+        held.append(f"{fence}\n{code}\n{fence}")
+        return f"\n\n{_SGML_TOKEN}{len(held) - 1}{_SGML_TOKEN}\n\n"
+
+    markup = _SGML_COMMENT.sub("", markup)
+    markup = _SGML_VERBATIM.sub(keep, markup)
+    markup = _SGML_CDATA.sub(lambda inner: html.escape(inner.group(1)), markup)
+    markup = _SGML_DECLARATION.sub("", markup)
+    markup = _SGML_BLOCK.sub("\n\n", markup)
+    markup = _SGML_ENTITY.sub("", html.unescape(_SGML_TAG.sub("", markup)))
+    blocks = (" ".join(block.split()) for block in re.split(r"\n\s*\n", markup))
+    text = "\n\n".join(block for block in blocks if block)
+    return re.sub(f"{_SGML_TOKEN}(\\d+){_SGML_TOKEN}", lambda token: held[int(token.group(1))], text)
+
+
+def _sgml(path: Path, source: Source) -> Iterator[Item]:
+    markup = _decode(path.read_bytes()).replace(_SGML_TOKEN, "").replace("\r\n", "\n").replace("\r", "\n")
+    yield None, {"text": sgml_text(markup)}, None
 
 
 # ---- XML and DOCX ---------------------------------------------------------------------
@@ -597,15 +882,15 @@ def _xls(path: Path, source: Source) -> Iterator[Item]:
         yield from _table_rows(rows, source, f"sheet {sheet.name} ")
 
 
-def _library_version(module: str) -> Callable[[], str]:
+def _library_version(module: str, own: str = "1") -> Callable[[], str]:
     """Extractor version that includes the library's, since a new release may read differently (I2)."""
 
     def version() -> str:
         try:
             library = __import__(module)
         except ImportError:
-            return "1"
-        return f"1+{module}-{getattr(library, '__version__', getattr(library, '__VERSION__', 'unknown'))}"
+            return own
+        return f"{own}+{module}-{getattr(library, '__version__', getattr(library, '__VERSION__', 'unknown'))}"
 
     return version
 
@@ -618,16 +903,19 @@ EXTRACTORS: dict[str, Extractor] = {
     ".text": _TEXT,
     ".md": _TEXT,
     ".markdown": _TEXT,
+    ".rst": _TEXT,
     ".html": _HTML,
     ".htm": _HTML,
     # Version 2 reads chosen, rejected and label beside messages, which version 1 ignored.
     ".json": Extractor("json", lambda: "2", _json),
     ".jsonl": Extractor("jsonl", lambda: "2", _jsonl),
     ".ndjson": Extractor("jsonl", lambda: "2", _jsonl),
-    ".pdf": Extractor("pdf", _library_version("pypdf"), _pdf),
+    # Version 2 removes running headers, footers and page numbers and joins hyphenated words.
+    ".pdf": Extractor("pdf", _library_version("pypdf", "2"), _pdf),
     ".docx": Extractor("docx", lambda: "1", _docx),
     ".doc": Extractor("doc", lambda: "1", _doc),
     ".xml": Extractor("xml", lambda: "1", _xml),
+    ".sgml": Extractor("sgml", lambda: "1", _sgml),
     ".csv": Extractor("csv", lambda: "1", _delimited(",")),
     ".tsv": Extractor("csv", lambda: "1", _delimited("\t")),
     ".xlsx": Extractor("xlsx", _library_version("openpyxl"), _xlsx),
@@ -637,6 +925,20 @@ EXTRACTORS: dict[str, Extractor] = {
 
 
 # -------------------------------------------------------------------------- conversion
+
+
+def _corpus(name: str | None):
+    """The converter of a collection, or None for a source that has none."""
+    if name not in CORPORA:
+        return None
+    from llmframework import corpora  # here, not at the top: it builds on this module
+
+    return corpora.BY_NAME[name]
+
+
+def _hidden(file: Path, folder: Path) -> bool:
+    """Inside a folder whose name begins with a dot, such as ``.git``: never training data."""
+    return any(part.startswith(".") for part in file.relative_to(folder).parts[:-1])
 
 
 def _expand(sources: Sequence[Source]) -> list[Source]:
@@ -649,23 +951,34 @@ def _expand(sources: Sequence[Source]) -> list[Source]:
         license_id = UNKNOWN_LICENSE if blank else canonical_license(source.license)
         if source.format is not None and source.format not in FORMATS:
             raise ValueError(f"unknown format {source.format!r}: it is one of {', '.join(FORMATS)}")
-        found = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
+        corpus, options = _corpus(source.format), None
+        if corpus is not None:
+            options = corpus.settle(source.options or {}, path)
+            found = corpus.files(path)
+            if not found:
+                raise ValueError(f"{path}: {corpus.nothing}")
+        elif source.options:
+            raise ValueError(f"options belong to a collection's converter: give a format of {', '.join(CORPORA)}")
+        else:
+            found = sorted(p for p in path.rglob("*") if p.is_file() and not _hidden(p, path)) if path.is_dir() else [path]
         for file in found:
             key = os.path.normcase(os.path.abspath(file))
             if key in files:
                 raise ValueError(f"{file} is listed more than once")
-            files[key] = Source(Path(os.path.abspath(file)), license_id, source.mapping, source.format)
+            files[key] = Source(Path(os.path.abspath(file)), license_id, source.mapping, source.format, options)
     return list(files.values())
 
 
-def _relative_names(files: Sequence[Source], root: Path | None) -> dict[Path, str]:
+def _relative_names(files: Sequence[Source], root: Path | None, folders: Sequence[Path] = ()) -> dict[Path, str]:
     """The path recorded for each file: relative to ``root`` (default: the deepest folder
-    containing every input), so the result does not depend on where the corpus is mounted."""
+    containing every input), so the result does not depend on where the corpus is mounted.
+    ``folders`` are the folders of collections: a path in one starts at the folder given,
+    so a repository's name is in the path of its files even when it is the only one."""
     if not files:
         return {}
     if root is None:
         try:
-            root = Path(os.path.commonpath([str(f.path.parent) for f in files]))
+            root = Path(os.path.commonpath([str(f.path.parent) for f in files] + [str(folder) for folder in folders]))
         except ValueError:  # e.g. inputs on different drives
             return {f.path: unicodedata.normalize("NFC", f.path.as_posix()) for f in files}
     root = Path(os.path.abspath(root))
@@ -693,7 +1006,8 @@ class _ShardWriter:
         self._file = None
         self._size = 0
 
-    def write(self, line: bytes, source: Mapping[str, str]) -> None:
+    def write(self, line: bytes, source: Mapping[str, Any], split: Mapping[str, Any] | None = None,
+              options: Mapping[str, Any] | None = None) -> None:  # fmt: skip
         if self._file is None or (self._size and self._size + len(line) > self.max_bytes):
             self.close()
             path = f"shards/{_slug(self.license)}-{len(self.entries):05d}.jsonl"
@@ -707,6 +1021,10 @@ class _ShardWriter:
         if not lineage["sources"] or lineage["sources"][-1] != origin:
             lineage["sources"].append(origin)
         lineage["extractors"][source["extractor"]] = source["extractor_version"]
+        if split:  # only where it changed what was written, so other shards are what they were
+            lineage["split"] = dict(split)
+        if options:  # what a collection's converter was told: part of what was done (I2)
+            lineage.setdefault("options", {}).update(options)
 
     def close(self) -> None:
         if self._file is not None:
@@ -720,6 +1038,7 @@ def convert(
     *,
     root: Path | None = None,
     max_shard_bytes: int = MAX_SHARD_BYTES,
+    max_chars: int = DEFAULT_MAX_CHARS,
 ) -> IngestReport:
     """Extract, normalise and shard ``sources`` into ``out_dir``.
 
@@ -729,29 +1048,41 @@ def convert(
     not a licence identifier raises ``ManifestError(codes=["invalid_license"])`` before
     anything is written (M7).
 
-    A file that yields no record gets exactly one whole-file rejection, so
-    ``discovered == converted + whole-file rejections``.
+    A file that yields no record gets exactly one whole-file rejection, unless a
+    collection's options left it out, so
+    ``discovered == converted + whole-file rejections + passed_over``.
+
+    A text record longer than ``max_chars`` characters becomes several (I15), because a
+    training stage cuts a record to its context length: about three characters for each
+    token of the shortest ``max_seq_len`` the data will be trained at is safe. 0 never
+    splits. Conversations, preferences and feedback are never split.
     """
     out_dir = Path(out_dir)
     if (out_dir / "shards").exists() and any((out_dir / "shards").iterdir()):
         raise ManifestError(f"{out_dir} already contains shards", codes=["output_not_empty"])
 
     files = _expand(sources)
-    names = _relative_names(files, root)
+    names = _relative_names(files, root, [Path(os.path.abspath(source.path)) for source in sources
+                                          if source.format in CORPORA and Path(source.path).is_dir()])  # fmt: skip
     files.sort(key=lambda f: names[f.path])  # the order of `sources` must not matter (I2)
 
     writers: dict[str, _ShardWriter] = {}
     rejections: list[Rejection] = []
-    converted = records = 0
+    notices: list[Notice] = []
+    left_out: dict[str, int] = {}
+    converted = records = split = longest = passed_over = 0
+    splitting = {"max_chars": max_chars, "version": SPLITTER_VERSION}
 
     for file in files:
         shown = str(file.path)
-        extractor = EXTRACTORS.get(file.path.suffix.lower())
+        corpus = _corpus(file.format)
+        extractor = EXTRACTORS.get(file.path.suffix.lower()) if corpus is None else corpus.extractor(file.path)
         if extractor is None:
             rejections.append(Rejection(shown, None, "unsupported_format"))  # I7
             continue
         license_id = file.license
-        written = 0
+        told = None if corpus is None else {corpus.name: corpus.recorded(file.options)}
+        written = tallied = 0
         partial: list[Rejection] = []
         try:
             origin = {
@@ -762,20 +1093,37 @@ def convert(
                 "extractor_version": extractor.version(),
             }
             for position, (locator, payload, reason) in enumerate(extractor.extract(file.path, file)):
+                if isinstance(reason, Notice):
+                    notices.append(dataclasses.replace(reason, source=shown))
+                    continue
+                if isinstance(reason, Tally):
+                    left_out[reason.reason] = left_out.get(reason.reason, 0) + reason.count
+                    tallied += reason.count
+                    continue
+                parts: list[Mapping[str, Any]] = [] if payload is None else [payload]
                 if payload is not None and "text" in payload:
-                    payload = {"text": normalise(payload["text"])}
-                    if not payload["text"]:
-                        payload, reason = None, "empty"
-                if payload is None:
+                    parts = [{"text": piece} for piece in split_text(normalise(payload["text"]), max_chars)]
+                    if not parts[0]["text"]:
+                        parts, reason = [], "empty"
+                    split += len(parts) > 1
+                    longest = max([longest, *(len(part["text"]) for part in parts)])
+                if not parts:
                     partial.append(Rejection(shown, locator, reason or "empty"))
                     continue
-                identity = canonical_json([origin["sha256"], position, payload]).encode("utf-8")
-                record = {"id": sha256_bytes(identity), **payload, "source": origin}
-                writer = writers.get(license_id)
-                if writer is None:
-                    writer = writers[license_id] = _ShardWriter(out_dir, license_id, max_shard_bytes)
-                writer.write(canonical_json(record).encode("utf-8") + b"\n", origin)
-                written += 1
+                for number, part in enumerate(parts):
+                    # The first part is identified as an unsplit record always was, so the
+                    # records of a short document are the ones they were before I15.
+                    place = [origin["sha256"], position, part] if number == 0 else [origin["sha256"], position, number, part]
+                    whence = origin if len(parts) == 1 else {**origin, "part": number + 1, "parts": len(parts)}
+                    if extractor.itemised and locator:
+                        whence = {**whence, "item": locator}
+                    record = {"id": sha256_bytes(canonical_json(place).encode("utf-8")), **part, "source": whence}
+                    writer = writers.get(license_id)
+                    if writer is None:
+                        writer = writers[license_id] = _ShardWriter(out_dir, license_id, max_shard_bytes)
+                    writer.write(canonical_json(record).encode("utf-8") + b"\n", origin,
+                                 splitting if len(parts) > 1 else None, told)  # fmt: skip
+                    written += 1
         except Reject as rejected:
             partial.append(Rejection(shown, None, str(rejected)))
         except OSError:
@@ -785,6 +1133,8 @@ def convert(
             converted += 1
             records += written
             rejections += partial
+        elif tallied and not partial:
+            passed_over += 1  # nothing wrong with it: the options left it out
         else:
             whole = [r for r in partial if r.locator is None]
             reasons = {r.reason for r in partial}
@@ -803,7 +1153,8 @@ def convert(
     manifest = build_manifest(out_dir, entries)  # UNKNOWN licences are quarantined here (I6)
     out_dir.mkdir(parents=True, exist_ok=True)
     save_manifest(manifest, out_dir / "manifest.json")
-    return IngestReport(manifest, len(files), converted, records, tuple(rejections))
+    return IngestReport(manifest, len(files), converted, records, tuple(rejections), tuple(notices), split, longest,
+                        dict(sorted(left_out.items())), passed_over)  # fmt: skip
 
 
 def read_records(manifest: Manifest, root: Path) -> Iterator[dict]:

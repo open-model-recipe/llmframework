@@ -146,6 +146,36 @@ def make_pdf(text: str | None) -> bytes:
     return bytes(out)
 
 
+def make_pdf_pages(pages: list[list[str]]) -> bytes:
+    """A PDF with one page for each list of lines. A page with no lines has no text layer."""
+    count = len(pages)
+    kids = " ".join(f"{4 + 2 * index} 0 R" for index in range(count))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {count} >>".encode(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for index, lines in enumerate(pages):
+        content = b"\n".join(
+            b"BT /F1 10 Tf 72 " + str(740 - 14 * row).encode() + b" Td (" + line.encode("latin-1") + b") Tj ET"
+            for row, line in enumerate(lines)
+        )
+        objects.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {5 + 2 * index} 0 R "
+                       f"/Resources << /Font << /F1 3 0 R >> >> >>".encode())  # fmt: skip
+        objects.append(b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream")
+    out, offsets = bytearray(b"%PDF-1.4\n"), []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += str(number).encode() + b" 0 obj\n" + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 " + str(len(objects) + 1).encode() + b"\n0000000000 65535 f \n"
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += b"trailer\n<< /Size " + str(len(objects) + 1).encode() + b" /Root 1 0 R >>\n"
+    out += b"startxref\n" + str(xref).encode() + b"\n%%EOF\n"
+    return bytes(out)
+
+
 _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections import Counter
 from pathlib import Path
@@ -18,13 +19,15 @@ from typing import Any, Sequence
 
 from llmframework.backends.base import stage_method
 from llmframework.errors import RecipeError
-from llmframework.ingest import FORMATS, IngestReport, Source, convert
+from llmframework.census import BYTES_PER_TOKEN
+from llmframework import corpora
+from llmframework.ingest import CORPORA, DEFAULT_MAX_CHARS, FORMATS, IngestReport, Source, convert, record_text
 from llmframework.manifest import load_manifest
 from llmframework.recipe import Recipe, parse_recipe
 from llmframework.record import read_record
 from llmframework.run import Dataset, RecipeResult, run_recipe
 
-SOURCE_FIELDS = frozenset({"path", "license", "format", "mapping"})
+SOURCE_FIELDS = frozenset({"path", "license", "format", "mapping", "options"})
 BACKENDS = ("auto", "llamafactory", "reference")
 BACKEND_TITLES = {"llamafactory": "LLaMA-Factory", "reference": "the reference backend"}
 # How many rejections are listed one by one; the rest are counted by reason.
@@ -41,8 +44,18 @@ def _mapping(pairs: Sequence[str]) -> dict[str, str] | None:
     return mapping or None
 
 
+def _options(pairs: Sequence[str]) -> dict[str, str] | None:
+    options = {}
+    for pair in pairs:
+        name, separator, value = pair.partition("=")
+        if not separator or not name:
+            raise ValueError(f"--set takes NAME=VALUE (for example min_score=5), not {pair!r}")
+        options[name.strip().replace("-", "_")] = value
+    return options or None
+
+
 def _listed_sources(path: Path) -> list[Source]:
-    """The sources named in a JSON file: a list of ``{"path", "license", "format", "mapping"}``.
+    """The sources named in a JSON file: a list of ``{"path", "license", "format", "mapping", "options"}``.
     A relative path is relative to the folder the file is in."""
     try:
         entries = json.loads(path.read_text(encoding="utf-8"))
@@ -55,15 +68,23 @@ def _listed_sources(path: Path) -> list[Source]:
         unknown = sorted(entry.keys() - SOURCE_FIELDS)
         if unknown:
             raise ValueError(f"{path}: a source has no field {unknown[0]!r} (it has: {', '.join(sorted(SOURCE_FIELDS))})")
-        sources.append(Source((path.parent / entry["path"]), entry.get("license"), entry.get("mapping"), entry.get("format")))
+        options = entry.get("options")
+        if options is not None and not isinstance(options, dict):
+            raise ValueError(f'{path}: options is a set of names and values, like {{"min_score": 5}}')
+        if options and isinstance(options.get("catalog"), str):  # a file named there is beside the sources file
+            options = {**options, "catalog": str(path.parent / options["catalog"])}
+        sources.append(Source((path.parent / entry["path"]), entry.get("license"), entry.get("mapping"), entry.get("format"), options))
     return sources
 
 
 def _convert(args: argparse.Namespace) -> int:
-    sources = [Source(Path(path), args.license, _mapping(args.map), args.format) for path in args.paths]
+    options = _options(args.set)
+    if options and args.format not in CORPORA:
+        raise ValueError(f"--set gives an option to a collection's converter: add --format {' or --format '.join(CORPORA)}")
+    sources = [Source(Path(path), args.license, _mapping(args.map), args.format, options) for path in args.paths]
     if args.sources:
-        if args.license or args.format or args.map:
-            raise ValueError("--license, --format and --map apply to the paths on the command line; "
+        if args.license or args.format or args.map or args.set:
+            raise ValueError("--license, --format, --map and --set apply to the paths on the command line; "
                              "in a sources file each source carries its own")  # fmt: skip
         sources += _listed_sources(Path(args.sources))
     if not sources:
@@ -71,7 +92,13 @@ def _convert(args: argparse.Namespace) -> int:
     missing = [str(source.path) for source in sources if not source.path.exists()]
     if missing:
         raise ValueError(f"no such file or folder: {', '.join(missing)}")
-    report = convert(sources, Path(args.out), root=None if args.root is None else Path(args.root))
+    if args.max_chars < 0:
+        raise ValueError("--max-chars is a number of characters; 0 never splits")
+    corpora.progress = None if args.json else lambda text: print(text, file=sys.stderr, flush=True)
+    try:
+        report = convert(sources, Path(args.out), root=None if args.root is None else Path(args.root), max_chars=args.max_chars)
+    finally:
+        corpora.progress = None
     print(json.dumps(_as_json(report, args.out), indent=2) if args.json else _as_text(report, args.out))
     return 0 if report.records else 1
 
@@ -87,6 +114,10 @@ def _as_json(report: IngestReport, out: str) -> dict[str, Any]:
         "shards": [{"path": shard.path, "records": shard.records, "license": shard.license,
                     "quarantine": shard.quarantine} for shard in report.manifest.shards],  # fmt: skip
         "rejections": [{"source": r.source, "locator": r.locator, "reason": r.reason} for r in report.rejections],
+        "records_split": report.split,
+        "longest_record_chars": report.longest,
+        "notices": [{"source": n.source, "reason": n.reason, "detail": n.detail} for n in report.notices],
+        "left_out": dict(report.left_out),
     }
 
 
@@ -107,6 +138,23 @@ def _as_text(report: IngestReport, out: str) -> str:
         lines.append(f"  {shard.path}   {shard.records} records   {shard.license}{held}")
     if any(shard.quarantine == "unknown_license" for shard in report.manifest.shards):
         lines.append("  Files given no licence are kept apart and not trained on. Name their licence with --license.")
+    if report.longest:
+        lines += ["", f"The longest text record is {report.longest} characters: roughly {report.longest // 4} to "
+                      f"{math.ceil(report.longest / 3)} tokens of English text. A stage's max_seq_len should be at least that."]  # fmt: skip
+    if report.split:
+        lines.append(f"{report.split} long document(s) were split into records of that size or less; "
+                     f"--max-chars changes the size.")  # fmt: skip
+    if report.left_out:
+        lines += ["", f"Left out ({sum(report.left_out.values())}): not used, and nothing is wrong with them."]
+        width = max(len(f"{count:,}") for count in report.left_out.values())
+        for reason, count in report.left_out.items():
+            lines.append(f"  {count:>{width},}  {corpora.LEFT_OUT.get(reason, reason)}")
+    if report.notices:
+        lines += ["", f"Check these files ({len(report.notices)}): they were converted, but may not have been read well."]
+        for notice in report.notices[:LISTED]:
+            lines.append(f"  {notice.reason}   {notice.source}: {notice.detail}")
+        if len(report.notices) > LISTED:
+            lines.append(f"  ... and {len(report.notices) - LISTED} more; --json lists them all")
     if report.rejections:
         counts = Counter(rejection.reason for rejection in report.rejections)
         lines += ["", f"Rejected ({len(report.rejections)}): " + ", ".join(f"{n} {reason}" for reason, n in sorted(counts.items()))]
@@ -153,6 +201,71 @@ def _describe(args: argparse.Namespace) -> int:
     return 0
 
 
+def _write_recipe(args: argparse.Namespace) -> int:
+    from llmframework import template
+    from llmframework.backends.reference import describe_directory, describe_tokenizer_file
+
+    out = Path(args.out)
+    if out.exists():
+        raise ValueError(f"{out} already exists: a recipe is never written over. Name another file with --out, or delete it")
+    if bool(args.checkpoint) == bool(args.tokenizer):
+        raise ValueError("give --checkpoint (a model to adapt) or --tokenizer (to train a new model from scratch): one of the two")
+    if args.eval and len(args.eval) != len(args.data):
+        raise ValueError(f"{len(args.data)} --data folder(s) but {len(args.eval)} --eval folder(s): give one --eval for each "
+                         f"--data, in the same order")  # fmt: skip
+    folders = [template.read_data_folder(Path(folder)) for folder in args.data]
+    checkpoint = tokenizer = None
+    if args.checkpoint:
+        name, separator, folder = args.checkpoint.rpartition("=")
+        where = Path(folder)
+        if not (where / "config.json").is_file():
+            raise ValueError(f"{where} is not a checkpoint folder: it has no config.json")
+        checkpoint = describe_directory(where, name if separator else where.name)
+        model = f"--checkpoint {checkpoint.id}={where.as_posix()}"
+    else:
+        where = Path(args.tokenizer)
+        if not where.exists():
+            raise ValueError(f"no such file or folder: {where}")
+        tokenizer = describe_tokenizer_file(where)
+        model = f"--tokenizer {where.as_posix()}"
+    recipe = template.build(
+        folders, checkpoint=checkpoint, tokenizer=tokenizer, name=args.name, method=args.method, max_seq_len=args.max_seq_len,
+        batch_size=args.batch_size, max_gpu_hours=args.max_gpu_hours, moe=args.moe, d_model=args.d_model,
+        n_layers=args.n_layers, n_heads=args.n_heads,
+    )  # fmt: skip
+    if out.suffix.lower() == ".json":
+        text = json.dumps(recipe, indent=2) + "\n"
+    else:
+        text = template.to_yaml(recipe, [
+            f"{out.name}, written by `llmframework recipe` for the data and the model named on its command line.",
+            "Change anything you like: `train` checks the whole recipe before it trains.",
+        ])  # fmt: skip
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding="utf-8", newline="\n")
+
+    held_out = dict(zip(args.data, args.eval))
+    ordered = template.ordered_folders(folders)
+    paths = {id(folder): given for folder, given in zip(folders, args.data)}
+    what = f"adapting {checkpoint.id}" if checkpoint else "training a new model from scratch"
+    if args.moe:
+        what += f", {'converted to' if checkpoint else 'as'} a mixture of {args.moe} experts"
+    lines = [f"Wrote {out}: {len(ordered)} stage(s), {what}.", ""]
+    width = max(len(stage["name"]) for stage in recipe["stages"])
+    for number, (stage, folder) in enumerate(zip(recipe["stages"], ordered), start=1):
+        lines.append(f"  {number}  {stage['name']:<{width}}  {stage['method']:<5}  on {Path(paths[id(folder)]).as_posix()}  "
+                     f"({folder.records:,} {folder.kind} records)")  # fmt: skip
+    if checkpoint is not None and template.model_license(checkpoint) is None:
+        lines += ["", f"The model in {where} states no licence, so `train` will refuse it. Add a README.md to its folder "
+                      f"that starts with ---, license: apache-2.0, --- (its real licence), and write the recipe again."]  # fmt: skip
+    pairs = " ".join(f"--data {Path(paths[id(folder)]).as_posix()}"
+                     + (f" --eval {Path(held_out[paths[id(folder)]]).as_posix()}" if held_out else "") for folder in ordered)  # fmt: skip
+    lines += ["", "Train with:", f"  python -m llmframework train {out.as_posix()} {pairs} --out runs/{recipe['name']} {model}"]
+    if not held_out:
+        lines.append("  Add --eval DIR after each --data: held-out data, converted the same way. Without it nothing is promoted.")
+    print("\n".join(lines))
+    return 0
+
+
 def _recipe_file(path: Path) -> Recipe:
     """A recipe from a YAML file, or a JSON one (``.json``)."""
     try:
@@ -192,6 +305,23 @@ def _datasets(data: Sequence[str], held_out: Sequence[str]) -> list[Dataset]:
         manifests = [load_manifest(each / "manifest.json") for each in pair]
         datasets.append(Dataset(manifests[0], pair[0], *([manifests[1], pair[1]] if held_out else [])))
     return datasets
+
+
+def cut_records(dataset: Dataset, max_seq_len: int) -> tuple[int, int]:
+    """How many of a dataset's records look longer than a stage's context, and how many
+    there are. An estimate, from the length of the text: a record counts when it is well
+    over (a quarter) the context at ``BYTES_PER_TOKEN`` bytes a token."""
+    over = total = 0
+    limit = 1.25 * max_seq_len * BYTES_PER_TOKEN
+    for shard in dataset.manifest.shards:
+        if not shard.loadable:
+            continue
+        with open(Path(dataset.root) / shard.path, "rb") as lines:
+            for line in lines:
+                if line.strip():
+                    total += 1
+                    over += len(record_text(json.loads(line)).encode("utf-8")) > limit
+    return over, total
 
 
 def choose_backend(recipe: Recipe, stage_name: str, family: str | None, capabilities: dict[str, frozenset[str]],
@@ -281,6 +411,20 @@ def _train(args: argparse.Namespace) -> int:
         start = recipe.start_of(stage["name"]) or first
         print(f"  {stage['name']}: {stage['kind']}, {stage_method(recipe, stage)}, on "
               f"{BACKEND_TITLES[chosen[stage['name']]]}, starting from {start}")  # fmt: skip
+    counted: dict[tuple[str, int], tuple[int, int]] = {}
+    by_id = {dataset.manifest.id: dataset for dataset in datasets}
+    for stage in recipe.stages:
+        dataset = by_id.get(recipe.manifest_of(stage["name"]))
+        if dataset is None:
+            continue  # the run refuses this, with the reason
+        key = (dataset.manifest.id, stage["max_seq_len"])
+        if key not in counted:
+            counted[key] = cut_records(dataset, stage["max_seq_len"])
+        over, total = counted[key]
+        if over:
+            print(f"  Note: about {over} of {total} records for stage {stage['name']} look longer than its max_seq_len "
+                  f"({stage['max_seq_len']} tokens) and will be cut to it. To use all of the text, convert again with "
+                  f"--max-chars {3 * stage['max_seq_len']} or less, or raise max_seq_len.")  # fmt: skip
     if not args.eval:
         print("  No --eval given: nothing can be promoted without a held-out set to judge it on.")
     sys.stdout.flush()
@@ -316,6 +460,12 @@ def _result_text(recipe: Recipe, result: RecipeResult) -> str:
     return "\n".join(lines)
 
 
+def template_methods() -> tuple[str, ...]:
+    from llmframework.template import METHODS
+
+    return METHODS
+
+
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(prog="llmframework", description="Produce language models from pinned data and recipes.")
     commands = top.add_subparsers(dest="command", required=True, metavar="COMMAND")
@@ -330,17 +480,32 @@ def parser() -> argparse.ArgumentParser:
                'Sources with different licences or layouts go in a JSON file given with --sources:\n'
                '  [{"path": "wiki", "license": "CC-BY-SA-4.0"},\n'
                '   {"path": "chats.json", "license": "MIT", "format": "sharegpt"},\n'
-               '   {"path": "tickets.csv", "license": "Apache-2.0", "mapping": {"text": "description"}}]',
+               '   {"path": "tickets.csv", "license": "Apache-2.0", "mapping": {"text": "description"}},\n'
+               '   {"path": "stackoverflow.com", "license": "CC-BY-SA-4.0", "format": "stackexchange",\n'
+               '    "options": {"min_score": 5, "tags": ["python"]}}]',
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )  # fmt: skip
     one.add_argument("paths", nargs="*", metavar="PATH", help="a raw file, or a folder (every file under it)")
     one.add_argument("--out", required=True, metavar="DIR", help="the folder to write to; it must not already hold shards")
     one.add_argument("--license", metavar="ID", help="the licence of these files, as an SPDX identifier such as "
                      "Apache-2.0 or CC-BY-4.0 (or LicenseRef-<name>). Without it they are quarantined")  # fmt: skip
-    one.add_argument("--format", choices=FORMATS, help="the layout of JSON and JSONL records written for another tool")
+    one.add_argument("--format", choices=FORMATS,
+                     help="what the files already are, when their type alone does not say. alpaca, sharegpt, openai: "
+                          "the layout of JSON or JSONL files written for another tool. stackexchange: a Stack Exchange "
+                          "data dump (its folder, or Posts.xml). gutenberg: a folder of Project Gutenberg texts. docs: "
+                          "a folder of Git repositories, for their documentation files. It says how to read them: "
+                          "what is written is always this tool's own records")  # fmt: skip
+    one.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
+                     help="an option of --format stackexchange (records=conversations|preferences, min_score, tags, "
+                          "closed, rejected_score, gap, part=all|training|held_out, held_out_every), gutenberg (language, min_chars, unwrap, catalog) or docs "
+                          "(min_chars); repeat for more")  # fmt: skip
+    one.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS, metavar="N",
+                     help=f"split a document longer than N characters into several records, at paragraph and "
+                          f"sentence ends (default {DEFAULT_MAX_CHARS}; 0 never splits). A stage cuts a record to its "
+                          f"max_seq_len, so use about 3 characters for each token of it")  # fmt: skip
     one.add_argument("--map", action="append", default=[], metavar="NAME=FIELD",
                      help="where a field is in the files, e.g. text=description; repeat for more")  # fmt: skip
-    one.add_argument("--sources", metavar="FILE", help="a JSON file listing sources, each with its own licence, format and mapping")
+    one.add_argument("--sources", metavar="FILE", help="a JSON file listing sources, each with its own licence, format, mapping and options")
     one.add_argument("--root", metavar="DIR", help="the folder source paths are recorded relative to "
                      "(default: the deepest folder that contains every input)")  # fmt: skip
     one.add_argument("--json", action="store_true", help="print the result as JSON")
@@ -355,6 +520,40 @@ def parser() -> argparse.ArgumentParser:
     two.add_argument("path", metavar="PATH", help="a checkpoint directory, or a tokenizer.json (or its folder)")
     two.add_argument("--name", help="the name recipes will use for the checkpoint (default: the folder's name)")
     two.set_defaults(run=_describe)
+
+    four = commands.add_parser(
+        "recipe",
+        help="write the recipe for the data and the model you have",
+        description="Write a recipe. It has a stage for each --data folder, by what the folder holds: text is a "
+                    "pretrain stage, conversations sft, preferences dpo, ratings kto, in that order whatever order "
+                    "they are named in. The manifest ids, the model's revision, the tokenizer's hash and the "
+                    "licences are read from the folders, so nothing is copied by hand. The other options are the "
+                    "choices a recipe leaves; everything else can be changed in the file.",
+        epilog="Example:  llmframework recipe --data data/docs --data data/chats --checkpoint checkpoints/base-model",
+    )  # fmt: skip
+    four.add_argument("--data", action="append", required=True, metavar="DIR",
+                      help="a folder written by `convert`; repeat it for each kind of data")  # fmt: skip
+    four.add_argument("--eval", action="append", default=[], metavar="DIR",
+                      help="the held-out folder for each --data, in the same order: only used to print the train command")  # fmt: skip
+    four.add_argument("--checkpoint", metavar="[NAME=]DIR",
+                      help="the model to adapt: its folder, and optionally the name the recipe gives it (default: the folder's name)")  # fmt: skip
+    four.add_argument("--tokenizer", metavar="FILE", help="a tokenizer.json: train a new model from scratch instead")
+    four.add_argument("--name", help="the recipe's name (default: the model's name with -tuned, or my-model)")
+    four.add_argument("--method", choices=template_methods(), default="lora",
+                      help="how stages train: lora (default), qlora (least memory, needs a GPU) or full. The first "
+                           "stage of a new or converted model is always full")  # fmt: skip
+    four.add_argument("--max-seq-len", type=int, metavar="N",
+                      help="the context length of every stage (default 1024, or what the model can read if that is less)")  # fmt: skip
+    four.add_argument("--batch-size", type=int, metavar="N", help="examples in a step (default 4; 16 for a new model's first stage)")
+    four.add_argument("--max-gpu-hours", type=float, default=24, metavar="H", help="the budget the run may not exceed (default 24)")
+    four.add_argument("--moe", type=int, metavar="EXPERTS",
+                      help="a mixture-of-experts model with this many experts: a new one with --tokenizer, or the "
+                           "checkpoint converted to one")  # fmt: skip
+    four.add_argument("--d-model", type=int, default=512, metavar="N", help="a new model's width (default 512)")
+    four.add_argument("--n-layers", type=int, default=8, metavar="N", help="a new model's depth (default 8)")
+    four.add_argument("--n-heads", type=int, default=8, metavar="N", help="a new model's attention heads (default 8)")
+    four.add_argument("--out", default="recipe.yaml", metavar="FILE", help="the file to write (default recipe.yaml; .json writes JSON)")
+    four.set_defaults(run=_write_recipe)
 
     three = commands.add_parser(
         "train",
