@@ -291,7 +291,8 @@ estimates a 24-layer model from them, then measures the 24-layer model. On the o
 tried so far (GTX 1080 Ti, 11 GiB; width 1024, context 512, batch 4; full training, LoRA,
 and LoRA with gradient checkpointing), the best-case step time was within 1% of the
 measurement and the expected memory within 5%, with every measurement inside the estimated
-range. Those figures come from applying the rules above to that run's measurements. One
+range, in two separate runs. On the same device the reference backend trained a two-stage
+recipe, and a repeated run and a crashed-and-resumed run gave identical losses. One
 device and one model shape is evidence, not a guarantee: the margins in `E12` stay.
 
 Limits: the copy is a generic transformer, not the real architecture. QLoRA is benchmarked
