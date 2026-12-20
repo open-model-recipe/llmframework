@@ -14,7 +14,7 @@ promoted if it passes the gates the recipe sets.
 What works today, and where it has been run:
 
 - **Raw data conversion**: text, Markdown, HTML, XML, Word, PDF, JSON, CSV and Excel into
-  training data, with one command. Books and other long documents are split into records
+  training data, with one command, from a file, a folder or an archive, wherever it is. Books and other long documents are split into records
   that fit a stage's context, and PDF text is cleaned of headers, footers and hyphenation.
   Three collections have a converter of their own: a Stack Exchange data dump (questions
   and answers), Project Gutenberg books, and the documentation of Git repositories.
@@ -30,12 +30,13 @@ What works today, and where it has been run:
   LLaMA-Factory backend adds QLoRA, DPO, KTO and reward models.
 
 Not there yet: a command for estimating (it is run from Python), training on more than one
-GPU, and PPO. Every run so far has been a test run, with a test-sized model on one device; MoE has run on a CPU
-only, and the LLaMA-Factory backend against the real engine on a CPU only. The container
-image is new and has not been built by the project's tests. The converters for
-collections have been run on small samples made for the tests, not yet on a whole
-Stack Overflow dump or a whole Gutenberg library. `install.py` has installed a fresh
-Python on Windows; the image it now builds has not been built.
+GPU, and PPO.
+
+What has not been tried: every run so far has been a test run, with a test-sized model on
+one device. MoE has run on a CPU only. The converters for collections have been run on
+small samples made for the tests, not yet on a whole Stack Overflow dump or a whole
+Gutenberg library. `install.py` has set up a fresh Python on Windows; the container image,
+which it also builds, has not been built yet.
 
 | Read | For |
 |---|---|
@@ -77,6 +78,10 @@ Ready. Commands are typed as:  python -m llmframework <command>   (convert, reci
 | `--older-gpu` | The card is a GTX 10-series or earlier, which current PyTorch no longer supports |
 | `--torch "..."` | The check says PyTorch cannot use your GPU: give the build [pytorch.org](https://pytorch.org/get-started/locally/) names for your card, as you would give it to `pip`. On Windows `pip` installs a build with no GPU support unless told otherwise |
 | `--check` | You only want the check, with nothing installed |
+
+One thing `pip` cannot install: the [7-Zip](https://www.7-zip.org) program, which is needed
+only to read `.7z` archives, such as a Stack Exchange data dump. The check says whether it
+was found. The container image has it.
 
 A command is then typed as `python -m llmframework <command>`, from your project folder.
 
@@ -140,7 +145,15 @@ python -m llmframework convert raw-held-out --license CC-BY-4.0 --out eval
 The first command converts the training files. The second converts the held-out set the
 same way into its own folder: a model is judged on data it was not trained on.
 
-`raw` is a file or a folder; every file under a folder is read, and several can be named.
+**What to convert is the first thing in the command, and it is yours to set**: a file, a
+folder (every file under it is read), or an archive of either (`.zip`, `.tar`, `.tar.gz`,
+`.7z`), which is read without being unpacked. It can be anywhere on the machine, and
+several can be named:
+
+```
+python -m llmframework convert D:/library/handbook.pdf D:/library/manuals D:/downloads/papers.zip --license CC-BY-4.0 --out data
+```
+
 `--out` is a new folder that receives `manifest.json` and `shards/`. `--license` is the
 licence of those files (an SPDX identifier such as `Apache-2.0`, `MIT` or `CC-BY-4.0`, or
 `LicenseRef-<name>` for your own terms); files given no licence are converted but
@@ -217,7 +230,7 @@ The choices that are yours are options of the command:
 |---|---|---|
 | `--method` | `lora` | `lora`, `qlora` (least memory, needs a GPU) or `full` ([The training methods](#the-training-methods)) |
 | `--max-seq-len` | 1024, or what the model can read if that is less | Tokens per example; longer ones are cut |
-| `--batch-size` | 4 | Examples in a step. Preference stages use half |
+| `--batch-size` | 4 | Examples in a step. Preference stages use half. The first stage of a new model defaults to 16, and of a model converted to MoE to 8 |
 | `--max-gpu-hours` | 24 | The budget: the run stops when it is spent |
 | `--name` | the model's name with `-tuned` | The recipe's name, and the run's folder |
 | `--tokenizer FILE` | | In place of `--checkpoint`: train a new model from scratch, with that tokenizer. `--d-model`, `--n-layers` and `--n-heads` are its size |
@@ -232,14 +245,13 @@ command.
 
 ### 3. Train
 
-### 4. Train
-
 ```
 python -m llmframework train recipe.yaml --data data --eval eval --out runs/base-model-tuned --checkpoint my-org/base-model=checkpoints/base-model
 ```
 
-This is the line step 2 printed. `--checkpoint` says where the model the recipe names is. The command first prints which
-backend will train each stage, then trains, and ends with the result:
+This is the line step 2 printed. `--checkpoint` says where the model the recipe names is.
+The command first prints which backend will train each stage, then trains, and ends with
+the result:
 
 ```
 Recipe base-model-tuned: 1 stage(s), written to runs/base-model-tuned
@@ -435,6 +447,7 @@ Each has a complete walkthrough, commands and recipe, in
 | JSON, JSON Lines | `.json` `.jsonl` `.ndjson` | one record per object, of any kind | a `text` or `messages` field, a mapping, or a named layout |
 | CSV, TSV | `.csv` `.tsv` | one record per row | a `text` column, a mapping, or the Alpaca layout |
 | Excel | `.xlsx` `.xlsm` `.xls` | one record per row, sheet by sheet | `openpyxl` / `xlrd`, and a `text` column or a mapping |
+| An archive of any of these | `.zip` `.tar` `.tar.gz` `.tgz` `.tar.bz2` `.tar.xz` `.7z` | what each file in it becomes; every record names the file it came from | for `.7z`, the 7-Zip program |
 
 Documents (the first six rows) become **text records**, which train a `pretrain` stage:
 the model learns what the documents say. They do not become questions and answers; for an
@@ -442,7 +455,11 @@ the model learns what the documents say. They do not become questions and answer
 Stack Exchange data dump ([below](#collections-with-a-converter-of-their-own)).
 
 A folder is read whole, except what is inside a folder whose name begins with a dot
-(`.git`, `.github`).
+(`.git`, `.github`). An archive is read the same way, one file at a time, so it needs no
+room to be unpacked; only a `.7z` archive of many files is unpacked, into the system's
+temporary folder, and removed afterwards. Python cannot read `.7z` itself: the
+[7-Zip](https://www.7-zip.org) program does it, and `python install.py` says whether it
+found one. An archive inside an archive is not read.
 
 Licences are SPDX identifiers (`Apache-2.0`, `CC-BY-4.0`, ...) or `LicenseRef-<name>`; a
 source with no licence is kept but quarantined, and a misspelt one is an error. Files with
@@ -510,30 +527,33 @@ A file with a notice is still converted. Look at it, and leave it out if it is b
 
 A file's type says how to read it, not what it is. Three collections need more than
 that, and each has a converter, chosen with `--format` and adjusted with
-`--set NAME=VALUE` (repeat it for more than one).
+`--set NAME=VALUE` (repeat it for more than one). Each is given as it was downloaded: the
+archive itself, the folder it is in, or the folder it was unpacked into.
 
 What an option leaves out is counted and printed under "Left out", by reason. It is not
 an error: nothing is wrong with a closed question or a French book.
 
 #### Stack Overflow and other Stack Exchange sites
 
-The data dump of a site is one archive holding `Posts.xml`, `Users.xml`, `Votes.xml` and
-others. Only `Posts.xml` is read: it holds every question and answer, each answer with
-its score and the question it belongs to. Unpack it (with 7-Zip, for a `.7z` archive)
-and give the folder, or the file itself.
+The data dump of a site is one archive (`.7z`) holding `Posts.xml`, `Users.xml`,
+`Votes.xml` and others. Only `Posts.xml` is read: it holds every question and answer, each
+answer with its score and the question it belongs to. Give the archive as downloaded: the
+file is read out of it as it is decompressed and never written to disk, which for Stack
+Overflow saves about a hundred gigabytes. A folder the archive was unpacked into, or
+`Posts.xml` itself, works as well.
 
 Conversations, for an `sft` stage: each question (its title, then its body) with one
 answer, the one the asker accepted or else the one with the highest score.
 
 ```
-python -m llmframework convert raw/stackoverflow.com --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --out data/answers
+python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --out data/answers
 ```
 
 Preferences, for a `dpo` stage: the same question and answer, with a poorly voted answer
 to the same question as the worse reply. Questions that have no such answer are left out.
 
 ```
-python -m llmframework convert raw/stackoverflow.com --format stackexchange --license CC-BY-SA-4.0 --set records=preferences --out data/votes
+python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set records=preferences --out data/votes
 ```
 
 | `--set` | Default | Means |
@@ -559,7 +579,8 @@ Good to know:
   converter records the one licence you give for the whole dump.
 - Stack Overflow's own dump is very large (tens of millions of posts). The file is read
   twice, a little at a time, and never held in memory; the conversion prints how far it
-  is. It needs free disk space for its working file in the system's temporary folder: a
+  is. From the archive each reading decompresses it again, which is slower than reading
+  an unpacked `Posts.xml` but needs no room for one. It needs free disk space for its working file in the system's temporary folder: a
   few gigabytes for Stack Overflow itself. `tags` and a higher `min_score` are how
   to get a set of a size you can train on.
 - **Check the terms you downloaded it under.** The content is Creative Commons, but
@@ -569,13 +590,16 @@ Good to know:
 
 #### Project Gutenberg
 
-Give the folder the texts were unpacked into (`txt-files.tar` unpacks to one `.txt` file
-a book, in numbered folders). If `pg_catalog.csv` is in that folder it is used for each
-book's title and language, by the number in the file's name.
+The library is one file, `txt-files.tar`: one `.txt` file a book, in numbered folders.
+Give that file, and it is read without being unpacked:
 
 ```
-python -m llmframework convert raw/gutenberg --format gutenberg --license LicenseRef-public-domain --set language=en --out data/books
+python -m llmframework convert raw/gutenberg/txt-files.tar --format gutenberg --license LicenseRef-public-domain --set language=en --out data/books
 ```
+
+If `pg_catalog.csv` is in the same folder it is used for each book's title and language,
+by the number in the file's name. The folder that holds the two (`raw/gutenberg`) can be
+given instead, and so can a folder the texts were unpacked into.
 
 Each book is written without what Project Gutenberg adds to its file: everything before
 the `*** START OF THE PROJECT GUTENBERG EBOOK` line and from the `*** END OF` line on (the
@@ -588,9 +612,9 @@ running text; verse and anything indented keep their lines.
 | `language=` | every book | Only books wholly in these languages, by the catalogue's code: `language=en` or `language=en,fr` |
 | `min_chars=` | `500` | Shorter books are left out |
 | `unwrap=` | `yes` | `no` keeps every line break as typed |
-| `catalog=` | `pg_catalog.csv` in the folder | The catalogue file, when it is somewhere else |
+| `catalog=` | `pg_catalog.csv` beside `txt-files.tar`, or in the folder given | The catalogue file, when it is somewhere else |
 
-A file with no START line is rejected (`no_gutenberg_markers`), and so is a book whose
+A book with no START line is rejected (`no_gutenberg_markers`), and so is a book whose
 header says it is copyrighted (`copyrighted`): Project Gutenberg hosts some works that
 are still in copyright. The rest are in the public domain in the United States, which is
 not every country: check the law where you are. `LicenseRef-public-domain` is a name of
@@ -608,7 +632,8 @@ git clone --depth 1 --filter=blob:none --sparse https://github.com/django/django
 git -C raw/source_docs/django sparse-checkout set docs
 ```
 
-Then one command converts them all:
+An archive of a repository (GitHub's "Download ZIP", or a release's `.tar.gz`) can be
+given in place of a clone. Then one command converts them all:
 
 ```
 python -m llmframework convert raw/source_docs --format docs --license LicenseRef-project-docs --out data/docs
@@ -688,7 +713,7 @@ python -m llmframework convert --sources raw/sources.json --out data
 
 | Field | Is | The same as |
 |---|---|---|
-| `path` | a file or a folder, relative to the JSON file | a path on the command line |
+| `path` | a file, a folder or an archive, relative to the JSON file or anywhere (`D:/library`) | a path on the command line |
 | `license` | the licence of those files | `--license` |
 | `format` | what the files already are: a layout or a collection | `--format` |
 | `mapping` | where the content is, when its field has another name | `--map` |
@@ -740,8 +765,10 @@ range and lists what it assumed.
 
 ## Recipes in detail
 
-A recipe is a mapping, normally kept as YAML. [docs/SPEC.md](docs/SPEC.md) §3 lists every
-field; a misspelt field is an error that names the closest valid one.
+A recipe is a mapping, normally kept as YAML. The `recipe` command writes one
+([Quick start](#2-write-the-recipe)); this section is what is in it, for changing one or
+writing your own. [docs/SPEC.md](docs/SPEC.md) §3 lists every field; a misspelt field is an
+error that names the closest valid one.
 
 - `init`: `mode: base` with a checkpoint, its revision and tokenizer hash; or
   `mode: scratch` with a `blueprint` (the model's sizes), a tokenizer hash, a seed and a
@@ -780,8 +807,10 @@ the first stage trains.
 
 ### Mixture-of-experts models
 
-A `scratch` recipe builds an MoE model by saying so in its blueprint, and a `base` recipe
-adapts an MoE checkpoint (Mixtral or Qwen2-MoE style) like any other:
+`recipe --moe N` writes both recipes below: with `--tokenizer`, a new MoE model; with
+`--checkpoint`, a dense model converted to one. A `scratch` recipe builds an MoE model by
+saying so in its blueprint, and a `base` recipe adapts an MoE checkpoint (Mixtral or
+Qwen2-MoE style) like any other:
 
 ```yaml
 init:
@@ -857,8 +886,8 @@ python scripts/llamafactory_check.py
 ```
 
 It checks the installation, not your model: it makes a throwaway test model of its own
-(random weights, a few layers), trains it through the backend with LoRA, full training, LoRA in
-bf16 and QLoRA, resumes a run from the engine's checkpoint, restarts one as a rollback
+(random weights, a few layers), trains it through the backend with LoRA, full training,
+LoRA in bf16 and QLoRA, resumes a run from the engine's checkpoint, restarts one as a rollback
 would, stops one part-way, and trains DPO, KTO and reward-model stages. A case that fails
 is reported and the check goes on (`--only dpo,kto` runs some of them); it downloads
 nothing and prints a JSON report. With the container image from [Install](#install):
@@ -884,8 +913,9 @@ python scripts/gpu_check.py
 It measures shallow copies of a model, extrapolates to the full depth, then measures the
 full depth to see how close the extrapolation was; and it trains, repeats and resumes a
 throwaway test model of its own on the GPU. Neither says anything about the size of the
-model you will train: that is set by your recipe, your data and the method. It downloads nothing and prints a JSON report. When PyTorch cannot
-be loaded or cannot use the GPU, it says why and stops.
+model you will train: that is set by your recipe, your data and the method. It downloads
+nothing and prints a JSON report. When PyTorch cannot be loaded or cannot use the GPU, it
+says why and stops.
 
 ### If it does not run
 
@@ -914,8 +944,8 @@ python install.py --older-gpu
 ```
 
 It installs `torch==2.14.1 torchvision torchaudio` from
-`https://download.pytorch.org/whl/cu126` before the project. `2.14.1` was the newest build for CUDA 12.6 when this was written, and it runs on a GTX
-1080 Ti; the versions on offer are listed at <https://download.pytorch.org/whl/cu126/torch/>.
+`https://download.pytorch.org/whl/cu126` before the project. `2.14.1` was the newest build
+for CUDA 12.6 when this was written, and it runs on a GTX 1080 Ti; the versions on offer are listed at <https://download.pytorch.org/whl/cu126/torch/>.
 `torchvision` and `torchaudio` are named so that the builds matching that PyTorch are
 installed; LLaMA-Factory needs both, and `pip` keeps what is already there.
 
@@ -940,7 +970,7 @@ result = run_recipe(
     backend=ReferenceBackend(checkpoints={"my-org/base-model": Path("checkpoints/base-model")}),
     manifest=load_manifest(Path("data/manifest.json")), data_root=Path("data"),
     eval_manifest=load_manifest(Path("eval/manifest.json")), eval_root=Path("eval"),
-    out_dir=Path("runs/my-first-model"),
+    out_dir=Path("runs/base-model-tuned"),
 )
 print(result.status, result.checkpoint)
 for stage in result.stages:

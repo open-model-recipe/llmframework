@@ -102,6 +102,7 @@ tests/
   test_ingest_split.py        I15–I17: long documents split, PDF text cleaned, badly read files named
   test_corpora.py             I18–I20: a Stack Exchange dump, Project Gutenberg texts, the documentation of repositories
   test_template.py            W1–W5: the recipe command, and install.py
+  test_archives.py            I21: sources that are archives (.zip, .tar, .7z)
   test_cli.py                 the command line
   test_docs.py                every recipe, command and link in the README and the walkthroughs
   test_reference_backend.py   real training on a CPU (skipped without transformers and PEFT)

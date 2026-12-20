@@ -110,6 +110,14 @@ def install(torch: str | None) -> bool:
     return True
 
 
+def _seven_zip() -> bool:
+    """Whether the 7-Zip program is here: pip cannot install it, and only .7z archives need it."""
+    if any(shutil.which(name) for name in ("7z", "7zz", "7za", "7zr")):
+        return True
+    return any(os.environ.get(variable) and (Path(os.environ[variable]) / "7-Zip" / "7z.exe").is_file()
+               for variable in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"))  # fmt: skip
+
+
 def probe() -> dict:
     """What the Python running this has installed, and whether its PyTorch can use a GPU."""
     result = subprocess.run([sys.executable, "-P", "-c", _PROBE, json.dumps(PARTS)], capture_output=True, text=True)
@@ -134,6 +142,8 @@ def report(state: dict, compiler: bool, linux: bool) -> tuple[str, bool]:
                 missing.append(name)
     if linux:
         lines.append(f"  {'C compiler':<{width}}  " + ("found" if compiler else "not found: PyTorch may need one (gcc) on a GPU"))
+    lines.append(f"  {'7-Zip':<{width}}  " + ("found" if _seven_zip() else "not found: needed only to read .7z archives, such as a Stack "
+                                                "Exchange data dump (https://www.7-zip.org, or `apt install 7zip`)"))  # fmt: skip
     lines.append("")
     if gpu["usable"]:
         lines.append(f"GPU: {gpu['name']}. PyTorch can train on it.")

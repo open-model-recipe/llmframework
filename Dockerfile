@@ -13,8 +13,9 @@
 FROM python:3.12-slim
 
 # A C compiler: PyTorch compiles some GPU kernels the first time they are used.
+# 7-Zip: reads .7z archives, such as a Stack Exchange data dump, which Python cannot.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends gcc \
+    && apt-get install -y --no-install-recommends gcc 7zip \
     && rm -rf /var/lib/apt/lists/*
 
 # A graphics card too old for current PyTorch builds (GTX 10-series and earlier) needs an older build:

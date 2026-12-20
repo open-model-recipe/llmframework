@@ -297,6 +297,12 @@ def test_the_check_names_what_is_missing_and_says_what_the_gpu_can_do(installer,
     assert not ready and "LLaMA-Factory  MISSING: needed for QLoRA, DPO, KTO and reward models" in text
     assert "bitsandbytes   not installed" in text and "Not ready: LLaMA-Factory missing" in text, "QLoRA alone is not everything"
     assert "CPU-only build" in text and "python install.py --older-gpu" in text and "C compiler" not in text
+    # 7-Zip is a program, not a library: pip cannot install it, so the check says whether it is here.
+    monkeypatch.setattr(installer, "_seven_zip", lambda: False)
+    text, ready = installer.report({"found": ALL, "gpu": GPU}, compiler=True, linux=False)
+    assert ready and "7-Zip          not found: needed only to read .7z archives" in text, "not having it stops nothing else"
+    monkeypatch.setattr(installer, "_seven_zip", lambda: True)
+    assert "7-Zip          found" in installer.report({"found": ALL, "gpu": GPU}, compiler=True, linux=False)[0]
 
     ran = []
     monkeypatch.setattr(installer, "probe", lambda: {"found": without, "gpu": NO_GPU})
@@ -326,3 +332,4 @@ def test_a_clone_that_cannot_be_written_to_is_installed_from_a_copy(installer, m
 def test_the_container_image_is_installed_by_the_same_script(installer):
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "RUN python /opt/llmframework/install.py" in dockerfile and "install.py /opt/llmframework/" in dockerfile
+    assert "gcc 7zip" in dockerfile, "the image can read a .7z archive"

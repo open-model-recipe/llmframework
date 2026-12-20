@@ -485,7 +485,8 @@ def parser() -> argparse.ArgumentParser:
                '    "options": {"min_score": 5, "tags": ["python"]}}]',
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )  # fmt: skip
-    one.add_argument("paths", nargs="*", metavar="PATH", help="a raw file, or a folder (every file under it)")
+    one.add_argument("paths", nargs="*", metavar="PATH", help="what to convert, wherever it is: a file, a folder (every file under it), "
+                     "or an archive of either (.zip, .tar, .tar.gz, .7z)")  # fmt: skip
     one.add_argument("--out", required=True, metavar="DIR", help="the folder to write to; it must not already hold shards")
     one.add_argument("--license", metavar="ID", help="the licence of these files, as an SPDX identifier such as "
                      "Apache-2.0 or CC-BY-4.0 (or LicenseRef-<name>). Without it they are quarantined")  # fmt: skip

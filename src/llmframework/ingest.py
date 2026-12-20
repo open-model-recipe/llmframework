@@ -48,6 +48,7 @@ file that was read but looks badly extracted is named in the report's ``notices`
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import html
 import html.parser
@@ -57,7 +58,13 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
 import unicodedata
+import zipfile
+import zlib
 import xml.etree.ElementTree as ElementTree
 import xml.parsers.expat
 import zipfile
@@ -111,7 +118,7 @@ class Rejection:
     # "unsupported_format" | "empty" | "undecodable" | "unreadable" | "malformed_pdf" |
     # "malformed_docx" | "malformed_xml" | "malformed_csv" | "malformed_spreadsheet" | "unsafe_xml" |
     # "too_large" | "encrypted" | "extractor_unavailable" | "needs_conversion" |
-    # "unsupported_role" | "ambiguous_record"
+    # "unsupported_role" | "ambiguous_record" | "malformed_archive" | "nothing_to_read"
     reason: str
 
 
@@ -936,6 +943,230 @@ def _corpus(name: str | None):
     return corpora.BY_NAME[name]
 
 
+# ------------------------------------------------------------------------------ archives
+#
+# A source may be an archive (I21): what is in it is read as the files of a folder would
+# be, without the archive being unpacked by hand. One member at a time is on disk.
+
+_TAR_ENDINGS = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
+ARCHIVE_ENDINGS = (".zip", ".7z", *_TAR_ENDINGS)
+NO_SEVEN_ZIP = (
+    "reading a .7z archive needs the 7-Zip program (7z), which was not found: install it (https://www.7-zip.org; "
+    "on Debian or Ubuntu, `apt install 7zip`), or unpack the archive and give the folder"
+)
+_ARCHIVE_ERRORS: tuple[type[BaseException], ...] = (zipfile.BadZipFile, tarfile.TarError, EOFError, zlib.error, NotImplementedError)
+try:
+    import lzma
+
+    _ARCHIVE_ERRORS += (lzma.LZMAError,)
+except ImportError:  # a Python built without it: .tar.xz then fails as unreadable
+    pass
+
+
+def archive_kind(path: Path | str) -> str | None:
+    """``zip``, ``tar`` or ``7z`` for an archive this module reads, by its name; else None."""
+    name = Path(path).name.lower()
+    if name.endswith(".zip"):
+        return "zip"
+    if name.endswith(".7z"):
+        return "7z"
+    return "tar" if name.endswith(_TAR_ENDINGS) else None
+
+
+def seven_zip() -> str | None:
+    """The 7-Zip program, if this machine has one: Python cannot read ``.7z`` itself."""
+    for name in ("7z", "7zz", "7za", "7zr"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for variable in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+        folder = os.environ.get(variable)
+        if folder and (Path(folder) / "7-Zip" / "7z.exe").is_file():
+            return str(Path(folder) / "7-Zip" / "7z.exe")
+    return None
+
+
+def _seven_zip(*arguments: str) -> subprocess.CompletedProcess:
+    program = seven_zip()
+    if program is None:
+        raise ValueError(NO_SEVEN_ZIP)
+    done = subprocess.run([program, *arguments], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")  # fmt: skip
+    if done.returncode != 0:
+        raise Reject("malformed_archive")
+    return done
+
+
+def _member_name(name: str) -> str:
+    name = name.replace("\\", "/")
+    while name.startswith("./"):
+        name = name[2:]
+    return unicodedata.normalize("NFC", name.lstrip("/"))
+
+
+def _member_hidden(name: str) -> bool:
+    """In a folder whose name begins with a dot, or one an archiving tool added: never data."""
+    return any(part.startswith(".") or part == "__MACOSX" for part in name.split("/")[:-1])
+
+
+def archive_names(path: Path) -> Iterator[str]:
+    """The names of the files in an archive, without reading what is in them."""
+    kind = archive_kind(path)
+    try:
+        if kind == "zip":
+            with zipfile.ZipFile(path) as archive:
+                yield from (_member_name(info.filename) for info in archive.infolist() if not info.is_dir())
+        elif kind == "tar":
+            with tarfile.open(path, "r:*") as archive:
+                yield from (_member_name(member.name) for member in archive if member.isfile())
+        else:
+            listed = _seven_zip("l", "-slt", "-ba", "-bd", str(path)).stdout
+            blocks = [dict(line.split(" = ", 1) for line in block.splitlines() if " = " in line) for block in listed.split("\n\n")]
+            yield from (_member_name(block["Path"]) for block in blocks
+                        if "Path" in block and block.get("Folder", "-") != "+" and not block.get("Attributes", "").startswith("D"))  # fmt: skip
+    except _ARCHIVE_ERRORS:
+        raise Reject("malformed_archive") from None
+
+
+def archive_holds(path: Path, wanted: Callable[[str], bool]) -> bool:
+    """Whether an archive has a file ``wanted`` accepts. An archive that cannot be listed
+    is taken to: reading it then says what is wrong with it."""
+    try:
+        return any(wanted(name) for name in archive_names(path))
+    except (Reject, OSError):
+        return True
+
+
+@contextlib.contextmanager
+def open_member(path: Path, wanted: Callable[[str], bool]) -> Iterator[Any]:
+    """The first file in an archive that ``wanted`` accepts, as a stream of bytes that is
+    never unpacked to disk: for a member larger than the disk has room for."""
+    kind = archive_kind(path)
+    try:
+        if kind == "zip":
+            with zipfile.ZipFile(path) as archive:
+                found = [info for info in archive.infolist() if not info.is_dir() and wanted(_member_name(info.filename))]
+                if not found:
+                    raise Reject("nothing_to_read")
+                try:
+                    stream = archive.open(found[0])
+                except RuntimeError:  # zipfile: the member needs a password
+                    raise Reject("encrypted") from None
+                with stream:
+                    yield stream
+        elif kind == "tar":
+            with tarfile.open(path, "r:*") as archive:
+                for member in archive:
+                    if member.isfile() and wanted(_member_name(member.name)):
+                        with archive.extractfile(member) as stream:
+                            yield stream
+                        return
+                raise Reject("nothing_to_read")
+        else:
+            named = [line[7:] for line in _seven_zip("l", "-slt", "-ba", "-bd", str(path)).stdout.splitlines()
+                     if line.startswith("Path = ") and wanted(_member_name(line[7:]))]  # fmt: skip
+            if not named:
+                raise Reject("nothing_to_read")
+            process = subprocess.Popen([seven_zip() or "7z", "e", "-so", "-bd", "-y", str(path), named[0]],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)  # fmt: skip
+            try:
+                yield process.stdout
+            except BaseException:
+                process.kill()  # the reader stopped early: nothing more is wanted from it
+                raise
+            finally:
+                process.stdout.close()
+                process.wait()
+            if process.returncode != 0:
+                raise Reject("malformed_archive")
+    except _ARCHIVE_ERRORS:  # also what reading the stream raises, when the archive is cut short
+        raise Reject("malformed_archive") from None
+
+
+def _members(path: Path, work: Path) -> Iterator[tuple[str, Callable[[], Any]]]:
+    """Each file in an archive: its name, and how to open it. ``.7z`` cannot be read a
+    member at a time, so it is unpacked whole into ``work`` first."""
+    kind = archive_kind(path)
+    if kind == "zip":
+        with zipfile.ZipFile(path) as archive:
+            for info in archive.infolist():
+                if not info.is_dir():
+                    yield _member_name(info.filename), lambda info=info: archive.open(info)
+    elif kind == "tar":
+        with tarfile.open(path, "r:*") as archive:
+            for member in archive:
+                if member.isfile():
+                    yield _member_name(member.name), lambda member=member: archive.extractfile(member)
+    else:
+        unpacked = work / "unpacked"
+        _seven_zip("x", "-y", "-bd", f"-o{unpacked}", str(path))
+        for file in sorted(f for f in unpacked.rglob("*") if f.is_file()):
+            yield _member_name(file.relative_to(unpacked).as_posix()), lambda file=file: open(file, "rb")
+
+
+def archive_extractor(name: str, pick: Callable[[str], "Extractor | None | bool"]) -> Extractor:
+    """An extractor for an archive: each file in it is read by the extractor ``pick``
+    gives for its name (None: no reader, rejected as ``unsupported_format``; False: not
+    for this conversion, passed over in silence). Every record says which file of the
+    archive it came from."""
+
+    def extract(path: Path, source: Source) -> Iterator[Item]:
+        read = False
+        with tempfile.TemporaryDirectory(prefix="llmframework-") as folder:
+            work = Path(folder)
+            (work / "member").mkdir()
+            try:
+                for member, opened in _members(path, work):
+                    reader = False if _member_hidden(member) else pick(member)
+                    if reader is False:
+                        continue
+                    read = True
+                    if reader is None:
+                        yield member, None, "unsupported_format"
+                        continue
+                    copy = work / "member" / (re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", member.rsplit("/", 1)[-1]) or "_")
+                    gave = False
+                    try:
+                        try:
+                            stream = opened()
+                        except RuntimeError:  # zipfile: the member needs a password
+                            raise Reject("encrypted") from None
+                        with stream, open(copy, "wb") as out:
+                            shutil.copyfileobj(stream, out)
+                        for locator, payload, reason in reader.extract(copy, source):
+                            gave = True
+                            if isinstance(reason, Notice):
+                                reason = dataclasses.replace(reason, detail=f"{member}: {reason.detail}")
+                            elif not isinstance(reason, Tally) and not (reader.itemised and locator):
+                                locator = f"{member}, {locator}" if locator else member
+                            yield locator, payload, reason
+                    except Reject as rejected:
+                        gave = True
+                        yield member, None, str(rejected)
+                    except OSError:
+                        gave = True
+                        yield member, None, "unreadable"
+                    finally:
+                        with contextlib.suppress(OSError):
+                            copy.unlink()
+                    if not gave:
+                        yield member, None, "empty"
+            except _ARCHIVE_ERRORS:
+                raise Reject("malformed_archive") from None
+        if not read:
+            raise Reject("nothing_to_read")
+
+    return Extractor(name, lambda: "1", extract, itemised=True)
+
+
+# An archive of ordinary documents: each file by the reader its own suffix has.
+_ARCHIVE = archive_extractor("archive", lambda member: None if archive_kind(member) else EXTRACTORS.get(Path(member).suffix.lower()))
+
+
+def _reader(path: Path) -> Extractor | None:
+    return _ARCHIVE if archive_kind(path) else EXTRACTORS.get(path.suffix.lower())
+
+
 def _hidden(file: Path, folder: Path) -> bool:
     """Inside a folder whose name begins with a dot, such as ``.git``: never training data."""
     return any(part.startswith(".") for part in file.relative_to(folder).parts[:-1])
@@ -954,13 +1185,15 @@ def _expand(sources: Sequence[Source]) -> list[Source]:
         corpus, options = _corpus(source.format), None
         if corpus is not None:
             options = corpus.settle(source.options or {}, path)
-            found = corpus.files(path)
+            found = corpus.find(path)
             if not found:
                 raise ValueError(f"{path}: {corpus.nothing}")
         elif source.options:
             raise ValueError(f"options belong to a collection's converter: give a format of {', '.join(CORPORA)}")
         else:
             found = sorted(p for p in path.rglob("*") if p.is_file() and not _hidden(p, path)) if path.is_dir() else [path]
+        if seven_zip() is None and any(archive_kind(file) == "7z" for file in found):
+            raise ValueError(NO_SEVEN_ZIP)
         for file in found:
             key = os.path.normcase(os.path.abspath(file))
             if key in files:
@@ -1076,7 +1309,7 @@ def convert(
     for file in files:
         shown = str(file.path)
         corpus = _corpus(file.format)
-        extractor = EXTRACTORS.get(file.path.suffix.lower()) if corpus is None else corpus.extractor(file.path)
+        extractor = _reader(file.path) if corpus is None else corpus.reader(file.path)
         if extractor is None:
             rejections.append(Rejection(shown, None, "unsupported_format"))  # I7
             continue

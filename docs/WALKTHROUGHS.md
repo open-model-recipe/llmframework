@@ -460,9 +460,9 @@ README says [why this order](../README.md#from-the-data-you-have-to-the-stages).
 
 | Folder | Holds | How it gets there |
 |---|---|---|
-| `raw/gutenberg/` | The books, one `.txt` file each, and `pg_catalog.csv` | Unpack Project Gutenberg's `txt-files.tar` there and put the catalogue beside it |
+| `raw/gutenberg/` | `txt-files.tar` and `pg_catalog.csv` | Download both from Project Gutenberg into it. Nothing is unpacked |
 | `raw/source_docs/` | A folder for each repository | `git clone` each one into it; the README shows a sparse checkout that fetches only the documentation |
-| `raw/stackoverflow.com/` | `Posts.xml` | Unpack it from the site's data dump. Read the terms the dump was downloaded under first: they may not allow training a model |
+| `raw/stackoverflow.com.7z` | The site's data dump, as downloaded | Nothing is unpacked; reading a `.7z` needs the 7-Zip program. Read the terms the dump was downloaded under first: they may not allow training a model |
 
 For the held-out sets, move a few books and one repository to `raw-held-out/gutenberg/`
 and `raw-held-out/source_docs/`. The Stack Overflow questions divide themselves:
@@ -481,10 +481,10 @@ of sources. `raw/library.json`, and the same file in `raw-held-out/`:
 ```
 python -m llmframework convert --sources raw/library.json --out data/library
 python -m llmframework convert --sources raw-held-out/library.json --out eval/library
-python -m llmframework convert raw/stackoverflow.com --format stackexchange --license CC-BY-SA-4.0 --set part=training --set min_score=5 --set tags=python --out data/answers
-python -m llmframework convert raw/stackoverflow.com --format stackexchange --license CC-BY-SA-4.0 --set part=held_out --set min_score=5 --set tags=python --out eval/answers
-python -m llmframework convert raw/stackoverflow.com --format stackexchange --license CC-BY-SA-4.0 --set records=preferences --set part=training --set tags=python --out data/votes
-python -m llmframework convert raw/stackoverflow.com --format stackexchange --license CC-BY-SA-4.0 --set records=preferences --set part=held_out --set tags=python --out eval/votes
+python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set part=training --set min_score=5 --set tags=python --out data/answers
+python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set part=held_out --set min_score=5 --set tags=python --out eval/answers
+python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set records=preferences --set part=training --set tags=python --out data/votes
+python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set records=preferences --set part=held_out --set tags=python --out eval/votes
 python -m llmframework recipe --data data/library --eval eval/library --data data/answers --eval eval/answers --data data/votes --eval eval/votes --checkpoint my-org/base-model=checkpoints/base-model --name my-programmer --max-gpu-hours 48
 ```
 

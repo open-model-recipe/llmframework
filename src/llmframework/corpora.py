@@ -12,6 +12,9 @@ A file's format says how to read it, not what it is for. Three collections need 
 
 Each is chosen with ``Source(format=...)`` and takes ``options``. What an option leaves
 out is counted (``Tally``), not rejected: nothing is wrong with a closed question.
+
+The source is a folder, a file, or an archive of either (I21): the dump or the library
+as it was downloaded.
 """
 
 from __future__ import annotations
@@ -31,7 +34,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
-from llmframework.ingest import EXTRACTORS, Extractor, Item, Reject, Source, Tally, normalise
+from llmframework.ingest import (
+    EXTRACTORS, Extractor, Item, Reject, Source, Tally, archive_extractor, archive_holds, archive_kind, normalise, open_member,
+)  # fmt: skip
 from llmframework.manifest import sha256_file
 
 # Set by a caller that wants to be told how a long conversion is going (the command line
@@ -109,11 +114,29 @@ class Corpus:
     name: str
     # option → (default, how to read a value given as text or as JSON)
     options: Mapping[str, tuple[Any, Callable[[Any], Any]]]
-    files: Callable[[Path], list[Path]]  # the files it reads, of a folder or a file
+    # Whether it reads a file, by the file's path below the folder (or in the archive) given.
+    reads: Callable[[str], bool]
     extractor: Callable[[Path], Extractor | None]
-    nothing: str  # said when ``files`` finds none
+    nothing: str  # said when ``find`` finds none
     # Options whose value is a file: recorded by its content, not by where it is.
     paths: tuple[str, ...] = ()  # their default is a file name, looked for beside the data
+    # True: its extractor reads one large file out of an archive itself, as a stream.
+    streams: bool = False
+
+    def find(self, path: Path) -> list[Path]:
+        """The files to read: the one given; or, of a folder, the ones this collection
+        reads, and failing those the archives in it that hold any."""
+        if path.is_file():
+            return [path] if archive_kind(path) is None or archive_holds(path, self.reads) else []
+        inside = sorted(file for file in path.rglob("*") if file.is_file())
+        found = [file for file in inside if self.reads(file.relative_to(path).as_posix())]
+        return found or [file for file in inside if archive_kind(file) and archive_holds(file, self.reads)]
+
+    def reader(self, path: Path) -> Extractor | None:
+        """The extractor for one of the files ``find`` gave."""
+        if archive_kind(path) is None or self.streams:
+            return self.extractor(path)
+        return archive_extractor(self.name, lambda member: self.extractor(Path(member)) if self.reads(member) else False)
 
     def settle(self, given: Mapping[str, Any], base: Path) -> dict[str, Any]:
         """Every option with its value: the one given, or the default. Raises
@@ -318,7 +341,8 @@ def _rows(path: Path) -> Iterator[dict[str, str]]:
     parser = xml.parsers.expat.ParserCreate()
     parser.EntityDeclHandler = refuse
     parser.StartElementHandler = start
-    with open(path, "rb") as file:
+    # In an archive the file is read as it is unpacked, and never written to disk.
+    with (open(path, "rb") if archive_kind(path) is None else open_member(path, _is_posts)) as file:
         while True:
             chunk = file.read(1 << 20)
             try:
@@ -475,10 +499,8 @@ def _stackexchange(path: Path, source: Source) -> Iterator[Item]:
         yield None, None, Tally(reason, count)
 
 
-def _posts_files(path: Path) -> list[Path]:
-    if path.is_file():
-        return [path]
-    return sorted(file for file in path.rglob("*") if file.is_file() and file.name.lower() == "posts.xml")
+def _is_posts(name: str) -> bool:
+    return name.rsplit("/", 1)[-1].lower() == "posts.xml"
 
 
 STACKEXCHANGE = Corpus(
@@ -495,9 +517,10 @@ STACKEXCHANGE = Corpus(
         "part": ("all", _one_of("all", "training", "held_out")),
         "held_out_every": (100, _whole(2)),
     },
-    files=_posts_files,
+    reads=_is_posts,
     extractor=lambda path: Extractor("stackexchange", lambda: "1", _stackexchange, itemised=True),
-    nothing="no Posts.xml here: give the folder of a Stack Exchange data dump, or its Posts.xml",
+    nothing="no Posts.xml here: give a Stack Exchange data dump (the archive as downloaded, or the folder it was unpacked into), or its Posts.xml",
+    streams=True,
 )
 
 
@@ -608,9 +631,9 @@ GUTENBERG = Corpus(
         "min_chars": (500, _whole(0)),  # shorter books are left out
         "unwrap": (True, _yes_no),  # join the lines of each paragraph
     },
-    files=lambda path: [path] if path.is_file() else sorted(file for file in path.rglob("*.txt") if file.is_file()),
+    reads=lambda name: name.lower().endswith(".txt"),
     extractor=lambda path: Extractor("gutenberg", lambda: "1", _gutenberg, itemised=True),
-    nothing="no .txt files here: give the folder the Project Gutenberg texts were unpacked into",
+    nothing="no .txt files here: give the Project Gutenberg texts (txt-files.tar as downloaded, or the folder it was unpacked into)",
     paths=("catalog",),
 )
 
@@ -623,14 +646,9 @@ _NOT_DOCS = re.compile(r"(?:cmakelists|requirements.*|constraints.*|licen[sc]e.*
                        r"top_level|sources|dependency_links|entry_points)\.txt|licen[sc]e(?:\..*)?|copying(?:\..*)?", re.I)  # fmt: skip
 
 
-def _doc_files(path: Path) -> list[Path]:
-    if path.is_file():
-        return [path]
-    return sorted(
-        file for file in path.rglob("*")
-        if file.is_file() and file.suffix.lower() in DOC_SUFFIXES
-        and not any(part.startswith(".") for part in file.relative_to(path).parts[:-1])
-    )  # fmt: skip
+def _is_doc(name: str) -> bool:
+    *folders, file = name.split("/")
+    return Path(file).suffix.lower() in DOC_SUFFIXES and not any(folder.startswith(".") for folder in folders)
 
 
 def _docs_extractor(path: Path) -> Extractor | None:
@@ -657,9 +675,9 @@ def _docs_extractor(path: Path) -> Extractor | None:
 DOCS = Corpus(
     name="docs",
     options={"min_chars": (100, _whole(0))},  # shorter files are left out
-    files=_doc_files,
+    reads=_is_doc,
     extractor=_docs_extractor,
-    nothing="no documentation files here (.md, .rst, .sgml, .txt): give the folder the repositories were cloned into",
+    nothing="no documentation files here (.md, .rst, .sgml, .txt): give the folder the repositories were cloned into, or an archive of one",
 )
 
 BY_NAME: Mapping[str, Corpus] = {corpus.name: corpus for corpus in (STACKEXCHANGE, GUTENBERG, DOCS)}

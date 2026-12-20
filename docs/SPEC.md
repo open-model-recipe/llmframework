@@ -1,12 +1,21 @@
 # llmframework — specification
 
-**Version 0.13.** Everything described here is implemented and tested unless it says
+**Version 0.14.** Everything described here is implemented and tested unless it says
 otherwise. Not implemented: backends other than the reference and LLaMA-Factory backends
 (§12), the `depth_upscale` transform, and a command for estimating (§2.1).
 
 The README is where to start: it shows how to install, convert data, write a recipe and
 train, and which stages and methods to choose; `WALKTHROUGHS.md` has a complete example
 for each way of training. This document is the rules.
+
+## What changed from v0.13
+
+1. **A source may be an archive** (§5, `I21`): `.zip`, `.tar` (plain or compressed) and
+   `.7z` are read as the folder they pack would be, for ordinary documents and for the
+   three collections. A Stack Exchange dump and the Project Gutenberg texts are converted
+   as they are downloaded.
+2. **A `recipe` command** (§2.1, `W1`–`W4`) and **`install.py`** (§2.1, `W5`), which v0.13
+   introduced, are unchanged; `install.py` now also says whether the 7-Zip program was found.
 
 ## What changed from v0.12
 
@@ -179,7 +188,8 @@ nothing was produced, 2 it could not be done (the reason is printed with its cod
   §5 for the files and folders named, into `DIR`. Prints what was converted, the manifest
   id, every shard, every rejection, how many long documents were split (`I15`), the
   length of the longest text record, every notice (`I17`), and what was left out, by
-  reason (`I1`). `--format` names what the files already are: a layout (`I13`) or a
+  reason (`I1`). A path is a file, a folder or an archive (`I21`), anywhere on the machine.
+  `--format` names what the files already are: a layout (`I13`) or a
   collection (`I18`–`I20`), whose options `--set` gives. A conversion of a collection
   prints how far it is, to standard error. `--sources FILE` reads a JSON list of sources
   (`path`, `license`, `format`, `mapping`, `options`) for inputs that differ; its paths
@@ -585,6 +595,20 @@ bytes. Text is normalised to NFC with `\n` line endings and no control character
   DocBook SGML is written as its page reads: tags and comments dropped, paragraphs
   re-flowed, and program listings, screens and synopses kept line for line, fenced.
   `source.path` starts at the folder given, so it begins with the repository's folder.
+- `I21` A source may be an archive, known by its name: `.zip`, `.tar`, `.tar.gz`/`.tgz`,
+  `.tar.bz2`, `.tar.xz` or `.7z`. Each file in it is read by the extractor a file of that
+  name in a folder would have, in the archive's order, and what is in a folder whose name
+  begins with a dot is not read. The archive is one input for `I1`; each record's
+  `source.path` is the archive's and its `source.item` names the file in it, and a file
+  that cannot be read is a rejection with that name as its locator. An archive that is
+  damaged is rejected with `malformed_archive`, one holding nothing the conversion reads
+  with `nothing_to_read`, a file in it that needs a password with `encrypted`, and an
+  archive inside an archive with `unsupported_format`. A collection (`I18`–`I20`) given
+  a folder reads the files in it, and only if there are none the archives in it that
+  hold any. The `Posts.xml` of a Stack Exchange dump is read from its archive as a
+  stream and MUST NOT be unpacked to disk. `.7z` is read by the 7-Zip program; without
+  one the conversion is refused before anything is written, and a `.7z` of many files
+  is unpacked to a temporary folder that is removed afterwards.
 
 The options a collection was converted with are in the lineage of every shard that holds
 its records, and so in the manifest id (`I2`); a file named by an option is recorded by
