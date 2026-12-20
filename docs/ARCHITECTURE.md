@@ -50,14 +50,19 @@ src/llmframework/
   licenses.py        SPDX licence identifiers and their canonical spelling
   calibrate.py       Calibration: a benchmark's measurements and the arithmetic on them (pure)
   benchmark.py       runs the calibration benchmark; the only module that needs PyTorch
+  run.py             run_stage(), run_recipe(): drive a backend; preflight, guardrails, rollback, budget, gate
+  record.py          RunRecord: the append-only, hash-chained run record
   dataloader.py      DeterministicLoader: batch(step) is a pure function; resume
   guardrails.py      StabilityMonitor: spike, NaN, router collapse → rollback / abort
   stages.py          locks (constitution, teacher, judge), curriculum ordering
   envs.py            agentic-RL environment contract, reward acceptance
   gates.py           promotion gates
   backends/
-    base.py          Backend protocol and capability flags
-    (reference.py, axolotl.py, open_instruct.py, olmo_core.py, torchtitan.py: after review)
+    base.py          Backend protocol, capabilities, events (pure)
+    reference.py     transformers + PEFT on one device; the only module that needs them
+    (axolotl.py, open_instruct.py, olmo_core.py, torchtitan.py: not started)
+scripts/
+  gpu_check.py       checks the benchmark's extrapolation and the reference backend on a GPU
 tests/
   conftest.py                 shared fixtures (documents, fake manifests, a tiny PDF)
   test_manifest.py            M1–M6
@@ -76,6 +81,8 @@ tests/
   test_census.py              T1–T4
   test_licenses.py            M7
   test_benchmark.py           the benchmark itself (skipped without PyTorch)
+  test_run.py                 A1–A3, B1–B8, with a scripted backend
+  test_reference_backend.py   real training on a CPU (skipped without transformers and PEFT)
   test_pipeline.py            the slice end to end
 ```
 
@@ -84,25 +91,43 @@ tests/
 ```python
 class Backend(Protocol):
     name: str
-    def capabilities(self) -> frozenset[str]: ...            # {"base", "scratch", "moe", "lora", ...}
+    def capabilities(self) -> frozenset[str]: ...             # {"base", "scratch", "dense", "lora", "sft", ...}
+    def versions(self) -> Mapping[str, str]: ...              # for the run record
+    def describe_tokenizer(self, recipe) -> TokenizerInfo: ...
     def describe_checkpoint(self, ref, revision) -> CheckpointInfo: ...
-    def render(self, recipe, stage, out_dir) -> list[Path]:  # native config files, for review
-    def probe(self, recipe, stage, steps) -> ProbeResult:    # measured peak memory, tokens/s
-    def train(self, recipe, stage, loader, state) -> Iterator[Event]: ...
+    def render(self, recipe, stage, out_dir) -> list[Path]:   # native config files, for review
+    def probe(self, recipe, stage, data, steps) -> ProbeResult:     # measured peak memory, tokens/s
+    def train(self, recipe, stage, data, start, *, out_dir, total_steps, checkpoint_every) -> Iterator[Event]: ...
+    def evaluate(self, recipe, stage, checkpoint, records) -> Mapping[str, float]: ...
     def export(self, checkpoint, out_dir) -> CheckpointInfo: ...
+```
+
+`run.run_stage` is the only caller. It checks the stage against the backend, verifies the
+data, hands the backend the records of each step in the core's order, and reads the events
+`train` yields:
+
+```
+check_stage ─► verify data ─► render ─► [probe] ─► train ──loss──► guardrail ─► continue
+                                                     ▲                 │
+                                                     └── rollback ◄────┤ (last good checkpoint, half the learning rate)
+                                                                       └─► abort / budget spent
+                                         done ─► evaluate start and result ─► exit gate ─► promoted | blocked
+                                                                                          │
+                                                             export ─► the next stage starts here (run_recipe)
 ```
 
 Rules for adapters:
 
 - A backend is chosen per stage, so pretraining and post-training can use different engines.
-- Preflight checks the stage's needs against `capabilities()`; asking a backend for
-  something it does not declare is an error before any work starts.
-- `render` writes the engine's own configuration untouched, so a reviewer sees exactly what
-  the engine will run and nothing is lost in translation.
-- The backend consumes batches from the core's loader (or proves it reproduces the same
-  order), so determinism is owned by the core, not re-implemented per engine.
-- `train` reports losses and expert load as events; the core's guardrails decide on
-  rollback. Backends do not decide promotion.
+- The stage's needs are checked against `capabilities()`; asking a backend for something
+  it does not declare is an error before any work starts.
+- `render` writes the engine's own configuration, so a reviewer sees exactly what the
+  engine will run. Its hash goes into the run record.
+- The backend consumes the core's batches, so determinism is owned by the core, not
+  re-implemented per engine.
+- `train` is a generator and must be lazy: the core judges each loss before the backend
+  does anything else, and stops it by closing the generator. Backends do not decide
+  rollbacks, budgets or promotion.
 
 | Stage need | First choice | Alternative |
 |---|---|---|
@@ -123,10 +148,14 @@ Done (the core, all of it tested on a CPU):
 4. `estimate`, with placeholder activation constants.
 5. `stages` and `envs`.
 
+6. The calibration benchmark (`calibrate` is pure, `benchmark` needs PyTorch).
+7. The run loop (`run`), the run record (`record`) and the reference backend, with real
+   end-to-end training runs of a tiny model: from scratch, and LoRA on a checkpoint.
+8. Chaining stages: each starts from the checkpoint the previous one promoted and exported.
+
 Still to do:
 
-6. Reference backend (`transformers` + PEFT) and a real end-to-end training run.
-7. The real-model probe before training. (The calibration benchmark, which measures a
-   shallow copy of the model, is done: `calibrate` is pure, `benchmark` needs PyTorch.)
-8. The run record (§8 of the spec) and a command-line entry point.
-9. Real backends, one at a time, each behind the same contract tests.
+9. A command-line entry point.
+10. Data per stage, for stages that train on generated data.
+11. Real backends, one at a time, each behind the same contract tests.
+12. Transforms (MoE upcycling, depth up-scaling), which need a backend that supports them.

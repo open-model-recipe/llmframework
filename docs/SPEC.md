@@ -1,11 +1,23 @@
 # llmframework — specification
 
-**Version 0.5.** The core described here is implemented and the contract tests in `tests/`
-pass. Not implemented: backend adapters (§12), the real-model probe (§4.3) and the run
-record (§8).
+**Version 0.6.** Everything described here is implemented and tested unless it says
+otherwise. Not implemented: backends other than the reference backend (§12), transforms,
+data that differs from stage to stage, and a command-line entry point.
 
 Words in capitals (MUST, MUST NOT, SHOULD) are requirements. Every requirement that a
 machine can check has an ID such as `M3`; the test that enforces it cites the same ID.
+
+## What changed from v0.5
+
+1. **Run loop** (§12, `B1`–`B8`): the core drives a backend through one stage, and owns
+   preflight, guardrails, rollback, budget, resume and promotion.
+2. **Run record** (§8, `A1`–`A3`): append-only and hash-chained.
+3. **Reference backend** (§12.1): trains a tiny model on a CPU, from scratch or with LoRA
+   on a checkpoint.
+4. **`pretrain`** is a stage kind, so a from-scratch recipe no longer calls its first
+   stage `sft`.
+5. **Stage chaining** (`B9`): `run_recipe` runs every stage in order, each from the
+   checkpoint the one before it promoted and exported.
 
 ## What changed from v0.4
 
@@ -192,7 +204,7 @@ there are three levels of confidence, and every estimate states which it is:
 2. **Calibrated** (§4.5): a short benchmark of a shallow copy of the model on the actual
    device. Seconds to a minute, nothing downloaded.
 3. **Measured**: a `probe` of the real model for a few steps, run by the backend before
-   training. Preflight blocks when a probe peaks above 95% of VRAM. Not implemented yet.
+   training. The run is refused when a probe peaks above 95% of the device's memory.
 
 ### 4.4 Choosing a size
 
@@ -352,9 +364,22 @@ hardware. Elsewhere the promise is identical data order.
 
 ## 8. Run record
 
-Each run writes an append-only record: recipe hash, manifest id, backend and versions,
-hardware, every guardrail event, every rollback, every gate decision with the hashes of
-its inputs. This is the audit trail that makes a result reproducible by someone else.
+Each run writes an append-only record, `record.jsonl`, one JSON object per line: what was
+run, every guardrail event, every rollback, every confirmed checkpoint, the gate decision,
+and how the run ended. This is the audit trail that lets someone else reproduce a result
+or check a promotion.
+
+- `A1` Every entry carries its position and the SHA-256 of the entry before it. Changing,
+  removing or reordering an entry is detected when the record is read.
+- `A2` The first entry holds the recipe hash, manifest id, stage, backend name and software
+  versions, tokenizer, resolved checkpoint, hardware as given, and the hash of each
+  configuration file the backend rendered. The gate entry holds the decision, every
+  failure, both sets of metrics, the locks, and the content hash of the checkpoint judged.
+- `A3` A directory that already holds a run is never overwritten. It can only be resumed
+  (`B7`), and a run that has ended cannot be resumed.
+
+A hash chain shows that nothing *before* the last entry was altered. It cannot show that
+entries were cut off the end; keep the last entry's hash elsewhere if that matters.
 
 ## 9. Stability guardrails
 
@@ -460,21 +485,91 @@ comparable and blocks.
 
 ## 12. Backend adapters
 
-The core never imports a training library. A backend adapter declares its capabilities,
-describes a checkpoint (tokenizer hash, architecture, family, licence), renders a recipe
-stage into the engine's native configuration, runs a probe, trains while emitting events,
-and exports a checkpoint.
+The core never imports a training library. A backend declares its capabilities, describes
+a tokenizer and a checkpoint (revision, tokenizer hash, architecture, family, licence),
+renders a stage into the engine's own configuration, runs a probe, trains while reporting
+events, evaluates, and exports a checkpoint. The interface is `backends/base.py`.
 
-| Use | Candidate | Licence | Verified 2026-12-20 |
+The backend trains; the core decides. `run_stage` drives one stage of a recipe through a
+backend, and `run_recipe` runs every stage in order. Everything below is enforced there,
+for every backend:
+
+- `B1` A stage needs capabilities: its mode, model family, method, stage kind and any
+  transforms. A backend that does not declare all of them is refused before any work. A
+  setting the backend would otherwise ignore is an error too. Every stage of a recipe is
+  checked before the first one trains.
+- `B2` The manifest MUST be the one the recipe pins, and its shards MUST match their
+  hashes, before training starts. All preflight problems are reported together.
+- `B3` The backend reports each step's loss as it happens, and the core judges it before
+  anything else runs. A checkpoint counts as good only once the *next* step's loss has
+  been accepted, because that loss is the first to be computed from its weights.
+- `B4` On a rollback the run returns to the last good checkpoint and its data position,
+  and the learning rate is halved. Each rollback halves it again. Checkpoints written
+  afterwards never overwrite earlier ones.
+- `B5` Tokens and device-hours are counted for all work, including work later rolled back,
+  and the run stops when the budget is spent (`S5`). All stages of a recipe draw on the
+  one budget.
+- `B6` A checkpoint is promoted only by passing the stage's exit gate, against the stage's
+  starting point evaluated on the same held-out set. With no held-out set the gate cannot
+  be established and the result is `blocked`.
+- `B7` A run that stopped part-way resumes from the last checkpoint in its record, with
+  the data order an uninterrupted run would have had. Rollbacks already used and budget
+  already spent carry over. A record made by a different recipe or stage, or started from
+  a different checkpoint, is refused. Stages that already ended are not run again.
+- `B8` A held-out set that shares a shard with the training manifest raises an integrity
+  flag, which blocks promotion (`G8`). Held-out shards are verified like training shards.
+- `B9` A promoted stage exports a self-contained checkpoint, and its content hash goes in
+  the record. The next stage starts from that export and records the same hash; a later
+  stage cannot run without it (`C6`), and an export that has changed on disk since it was
+  promoted is refused. The recipe stops at the first stage that is not promoted. Because
+  the hand-over is a portable checkpoint, each stage may use a different backend.
+
+Stage `params` is free-form (`P17`), but four entries belong to the run loop, not the
+backend: `batch_size` (default 8), `epochs` (default 1), `max_steps` (overrides `epochs`)
+and `checkpoint_every` (default 100 steps).
+
+A run directory holds one directory per stage (`01-<name>`, `02-<name>`, ...), each with
+its own record, rendered configuration, checkpoints and export. Each stage shuffles the
+data with its own seed (the recipe's seed plus the stage's position), and the rollback
+allowance (`S3`) is per stage.
+
+Every stage trains on the recipe's one manifest and is judged on the same held-out set.
+Giving a stage its own data, as generated-data stages will need, is not supported yet.
+
+### 12.1 The reference backend
+
+Plain `transformers` + PEFT, on one device, in float32. It exists to exercise the whole
+pipeline on a tiny model in CI and to be the simplest correct example of the contract.
+
+- Runs `pretrain` and `sft` stages on dense models, with full training or LoRA. It does
+  not declare QLoRA, MoE, transforms, the other stage kinds or multiple devices.
+- `scratch`: builds a Llama-style decoder from the blueprint, with weights seeded by the
+  recipe. `base`: loads a checkpoint directory in the `transformers` layout. A later stage
+  loads the previous stage's export the same way, so LoRA can follow full training.
+- A tokenizer is identified by the SHA-256 of its `tokenizer.json`.
+- A local checkpoint's revision is the first 40 hex characters of the content hash of its
+  directory, so any edit is a different revision (`P2`, `P5`). Its licence is read from
+  the model card's front matter; none means `UNKNOWN`, which no allow-list accepts (`P7`).
+- Nothing is downloaded unless the backend is created with `hub=True`. Then a checkpoint
+  that is not local is fetched from the Hugging Face Hub at the pinned commit.
+- Text records are encoded with the tokenizer's own special-token rules. Conversations use
+  the tokenizer's chat template when it has one, and plain `role: content` lines
+  otherwise; the rendered configuration says which.
+- An exported checkpoint is self-contained (a LoRA adapter is merged into its base) and
+  carries no licence unless one is given.
+- The learning rate is a pure function of the step, so a resumed run needs no scheduler
+  state. `eval_loss` is the mean negative log-likelihood per predicted token.
+
+| Use | Candidate | Licence | State |
 |---|---|---|---|
-| scratch, heavy pretraining, MoE | Olmo-core | Apache-2.0 | has an MoE module and HF conversion |
-| scratch, heavy pretraining, MoE | TorchTitan | BSD-3-Clause | ships MoE reference models |
-| base adaptation, post-training | Axolotl | Apache-2.0 | active, config-driven |
-| Olmo post-training | open-instruct | Apache-2.0 | Ai2's post-training codebase |
-| CI and small runs | reference adapter (`transformers` + PEFT) | Apache-2.0 | to be written first |
+| CI and small runs | reference backend (`transformers` + PEFT) | Apache-2.0 | implemented |
+| base adaptation, post-training | Axolotl | Apache-2.0 | not started |
+| Olmo post-training | open-instruct | Apache-2.0 | not started |
+| scratch, heavy pretraining, MoE | Olmo-core | Apache-2.0 | not started |
+| scratch, heavy pretraining, MoE | TorchTitan | BSD-3-Clause | not started |
 
 Not yet verified: whether Olmo-core is suitable for adapting a released checkpoint, or
-only for pretraining. v0.1 listed it for both; this draft assumes pretraining only.
+only for pretraining. This spec assumes pretraining only.
 
 ## 13. Decisions
 
@@ -496,7 +591,7 @@ Settled on 2026-12-20. Each records what was decided and whether it is in the co
 | 12 | Stage guardrails and exit gates | Checked in every recipe; the abort policy is the default guardrail; an exit gate is required (`C5`) | yes |
 | 13 | Token counts | A census beside the manifest, per tokenizer, with a labelled approximation as fallback (`T1`–`T4`) | yes |
 | 14 | Licence identifiers | SPDX ids, `LicenseRef-*`, or `UNKNOWN` (`M7`) | yes |
-| 15 | First backend | The reference adapter (`transformers` + PEFT), training a tiny model on a CPU in CI, before any real backend | not started |
+| 15 | First backend | The reference adapter (`transformers` + PEFT), training a tiny model on a CPU in CI, before any real backend | yes (§12.1) |
 
 Known gap: §3.1 says the router-collapse guardrail is mandatory for `moe_upcycle`. Recipe
 validation does not enforce that yet.

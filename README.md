@@ -8,13 +8,13 @@ A model-agnostic, provenance-first tool for producing language models: adapt an 
 checkpoint (`base`, the default, e.g. Olmo 3) or initialise a new one (`scratch`), with
 pinned data, cost estimates up front, deterministic training order and promotion gates.
 
-**Status: the core is implemented; no training backend exists yet.** Everything up to and
-around training works and is tested on a CPU: converting raw files into pinned shards,
-validating a recipe, estimating VRAM and GPU-hours, deterministic data order with exact
-resume, stability guardrails, post-training locks and promotion gates. What is missing is
-the adapter that hands a recipe to a training engine, so the tool cannot train a model yet.
-The estimator's own constants are uncalibrated placeholders; a short benchmark on your
-device replaces them with measurements (see below).
+**Status: the pipeline runs end to end with a reference backend; production backends do
+not exist yet.** Tested on a CPU: converting raw files into pinned shards, validating a
+recipe, estimating VRAM and GPU-hours, deterministic data order with exact resume,
+stability guardrails with rollback, a tamper-evident run record, and promotion gates. The
+reference backend (`transformers` + PEFT) trains a model from scratch or with LoRA on a
+checkpoint. It is built for small runs on one device, not for speed, and has only been run
+on a CPU with tiny models. QLoRA, MoE, data per stage and a command line are still to do.
 
 | Read | For |
 |---|---|
@@ -77,6 +77,53 @@ method, random weights) at a few depths and extrapolates to the full depth, so i
 download and works even when the full model would not fit. Without it, `estimate(workload,
 hardware)` gives an analytic estimate from a device's rated FLOP/s. Every estimate is a
 range and lists what it assumed. `pip install "llmframework[bench]"` adds PyTorch.
+
+## Training
+
+```python
+from pathlib import Path
+from llmframework.backends.reference import ReferenceBackend
+from llmframework.manifest import load_manifest
+from llmframework.recipe import parse_recipe
+from llmframework.run import run_recipe
+
+recipe = parse_recipe(recipe_document)                 # a mapping, e.g. loaded from YAML
+result = run_recipe(
+    recipe,
+    backend=ReferenceBackend(checkpoints={"my-org/base-model": Path("checkpoints/base")}),
+    manifest=load_manifest(Path("data/manifest.json")), data_root=Path("data"),
+    eval_manifest=load_manifest(Path("eval/manifest.json")), eval_root=Path("eval"),
+    out_dir=Path("runs/specialist-1"),
+)
+print(result.status, result.complete, result.checkpoint)
+for stage in result.stages:
+    print(stage.stage, stage.status, stage.rollbacks, stage.gpu_hours)
+```
+
+Before any compute is spent, the run checks the recipe against the tokenizer, the
+checkpoint, the data and what the backend can do. During training the core, not the
+backend, judges every step: a loss spike rolls the run back to the last good checkpoint at
+half the learning rate, and a spent budget stops it. Afterwards the result is evaluated
+against its starting point on the held-out set and is `promoted` only if it passes the
+stage's exit gate. A promoted stage exports a self-contained checkpoint, the next stage
+starts from it, and the recipe stops at the first stage that is not promoted. Each stage's
+`record.jsonl` records all of it; pass `resume=True` to continue a run that was
+interrupted. `pip install "llmframework[reference]"` adds the libraries the reference
+backend needs.
+
+### Checking a GPU
+
+The benchmark's memory measurement and the reference backend's GPU path can be checked on
+any machine with a CUDA GPU:
+
+```
+python -m pip install -e ".[dev,reference]"
+python scripts/gpu_check.py
+```
+
+It measures shallow copies of a model, extrapolates to the full depth, then measures the
+full depth to see how close the extrapolation was; and it trains, repeats and resumes a
+small model on the GPU. It downloads nothing and prints a JSON report.
 
 ## Install and run the tests
 

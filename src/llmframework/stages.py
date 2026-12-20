@@ -5,7 +5,7 @@ Spec: ``docs/SPEC.md`` §10.1 (L1–L5) and §10.4 (C1–C6).
 A stage is a mapping::
 
     name: rlaif-1
-    kind: constitutional_rlaif       # sft | distillation | constitutional_rlaif |
+    kind: constitutional_rlaif       # pretrain | sft | distillation | constitutional_rlaif |
                                      # honesty_calibration | agentic_rl | context_extension
     max_seq_len: 8192
     position_extension: yarn         # only when max_seq_len exceeds the model's positions
@@ -35,7 +35,7 @@ REQUIRED_LOCKS: Mapping[str, tuple[str, ...]] = {
 FLOATING_VERSIONS = frozenset({"latest", "main", "master", "head", "stable", ""})
 
 STAGE_KINDS = frozenset(
-    {"sft", "distillation", "constitutional_rlaif", "honesty_calibration", "agentic_rl", "context_extension"}
+    {"pretrain", "sft", "distillation", "constitutional_rlaif", "honesty_calibration", "agentic_rl", "context_extension"}
 )
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")

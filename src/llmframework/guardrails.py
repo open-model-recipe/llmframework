@@ -68,14 +68,15 @@ class StabilityMonitor:
     rollback (S2). The rollback count is for the whole run and never resets (S3).
     """
 
-    def __init__(self, policy: StabilityPolicy):
+    def __init__(self, policy: StabilityPolicy, rollbacks: int = 0):
+        """``rollbacks`` is the count already used by a run that is being resumed (S3)."""
         if policy.loss_spike_factor <= 1:
             raise ValueError("loss_spike_factor must be greater than 1")
         if policy.window < 1 or policy.max_rollbacks < 0:
             raise ValueError("window must be at least 1 and max_rollbacks at least 0")
         self.policy = policy
         self._losses: deque[float] = deque(maxlen=policy.window)
-        self._rollbacks = 0
+        self._rollbacks = rollbacks
         self._aborted = False
         self.last_reason: str | None = None  # why the last non-CONTINUE action was returned
 

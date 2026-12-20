@@ -1,1 +1,1 @@
-"""Backend adapters. Only the contract (``base.py``) exists until the spec is reviewed."""
+"""Backend adapters: the contract (``base.py``) and the reference backend (``reference.py``)."""

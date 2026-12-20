@@ -25,7 +25,10 @@ Repository = "https://github.com/open-model-recipe/llmframework"
 formats = ["pypdf>=5", "openpyxl>=3.1", "xlrd>=2.0"]
 # The calibration benchmark (llmframework.benchmark) trains a small model for a few steps.
 bench = ["torch>=2.2"]
-# The benchmark's own tests are skipped when torch is not installed.
+# The reference training backend (llmframework.backends.reference). Developed and tested
+# against torch 2.16, transformers 5.27, peft 0.22 and tokenizers 0.23; older versions are untried.
+reference = ["torch>=2.2", "transformers>=5", "peft>=0.22", "tokenizers>=0.23"]
+# Tests that need torch, transformers or peft are skipped when they are not installed.
 dev = ["pytest>=8", "pypdf>=5", "openpyxl>=3.1", "xlrd>=2.0"]
 
 [tool.setuptools.packages.find]
