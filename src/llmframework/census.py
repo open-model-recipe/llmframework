@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from llmframework.errors import ManifestError, TamperError
+from llmframework.ingest import record_text
 from llmframework.manifest import LicensePolicy, Manifest, canonical_json, select_shards
 
 SPEC_VERSION = 1
@@ -77,9 +78,7 @@ class TokenCensus:
 
 
 def _content(record: Mapping[str, Any]) -> str:
-    if "text" in record:
-        return record["text"]
-    return "\n".join(message["content"] for message in record.get("messages", ()))
+    return record_text(record)
 
 
 def count_tokens(

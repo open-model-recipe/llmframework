@@ -38,6 +38,7 @@ from llmframework.backends.base import (
 )
 from llmframework.devices import device_problem
 from llmframework.errors import PreflightError
+from llmframework.ingest import record_kind
 from llmframework.licenses import canonical_license
 from llmframework.manifest import canonical_json, sha256_bytes, sha256_file
 from llmframework.recipe import CheckpointInfo, Recipe, TokenizerInfo
@@ -185,6 +186,13 @@ class _Encoder:
         self.chat_format = "template" if self._chat is not None else "plain"
 
     def ids(self, record: Mapping[str, Any]) -> list[int]:
+        if record_kind(record) in ("preference", "feedback"):
+            # Training on the prompt alone would silently ignore what the record is for.
+            raise PreflightError(
+                f"record {record.get('id')} is a {record_kind(record)} record, which the reference backend "
+                f"cannot train on: it trains on text and on conversations",
+                codes=["unsupported_record"],
+            )
         if "messages" in record:
             messages = [{"role": m["role"], "content": m["content"]} for m in record["messages"]]
             if self._chat is not None:

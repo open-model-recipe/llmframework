@@ -5,8 +5,9 @@ Spec: ``docs/SPEC.md`` §10.1 (L1–L5) and §10.4 (C1–C6).
 A stage is a mapping::
 
     name: rlaif-1
-    kind: constitutional_rlaif       # pretrain | sft | distillation | constitutional_rlaif |
-                                     # honesty_calibration | agentic_rl | context_extension
+    kind: constitutional_rlaif       # pretrain | sft | dpo | kto | reward_model | distillation |
+                                     # constitutional_rlaif | honesty_calibration | agentic_rl |
+                                     # context_extension
     max_seq_len: 8192
     position_extension: yarn         # only when max_seq_len exceeds the model's positions
     locks:
@@ -34,9 +35,14 @@ REQUIRED_LOCKS: Mapping[str, tuple[str, ...]] = {
 
 FLOATING_VERSIONS = frozenset({"latest", "main", "master", "head", "stable", ""})
 
+# pretrain trains on text and sft on conversations. dpo and reward_model train on
+# preferences (a prompt with a better and a worse reply), kto on feedback (a conversation
+# whose last reply is marked wanted or unwanted). A reward_model stage produces a scorer,
+# not a language model, so no stage can follow it.
 STAGE_KINDS = frozenset(
-    {"pretrain", "sft", "distillation", "constitutional_rlaif", "honesty_calibration", "agentic_rl", "context_extension"}
-)
+    {"pretrain", "sft", "dpo", "kto", "reward_model", "distillation", "constitutional_rlaif", "honesty_calibration",
+     "agentic_rl", "context_extension"}
+)  # fmt: skip
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 

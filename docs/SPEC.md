@@ -1,12 +1,22 @@
 # llmframework — specification
 
-**Version 0.8.** Everything described here is implemented and tested unless it says
+**Version 0.9.** Everything described here is implemented and tested unless it says
 otherwise. Not implemented: backends other than the reference and LLaMA-Factory backends
 (§12), transforms,
 data that differs from stage to stage, and a command-line entry point.
 
 Words in capitals (MUST, MUST NOT, SHOULD) are requirements. Every requirement that a
 machine can check has an ID such as `M3`; the test that enforces it cites the same ID.
+
+## What changed from v0.8
+
+1. **Preference and feedback records** (§5, `I13`–`I14`): a prompt with a better and a
+   worse reply, and a conversation whose last reply is marked wanted or unwanted. JSON and
+   JSONL in the Alpaca, ShareGPT and OpenAI layouts are read by naming the layout.
+2. **Stage kinds `dpo`, `kto` and `reward_model`** (§12.2, `B16`–`B17`), run by the
+   LLaMA-Factory backend. PPO is not available: see §12.2.
+3. LLaMA-Factory and `bitsandbytes` are dependencies of the project (§12.2).
+4. `B11` also covers kernels that PyTorch compiles at run time.
 
 ## What changed from v0.7
 
@@ -322,8 +332,17 @@ includes its library's version, because a new release may read the same file dif
 Scanned PDFs need OCR, which is out of scope for v1: they are rejected with `needs_ocr`,
 never emitted as empty documents.
 
-**Canonical record**: `{id, text | messages, source: {path, sha256, license, extractor,
-extractor_version}}`. `id` is the SHA-256 of the source file's hash, the record's position
+**Canonical record**: `{id, <content>, source: {path, sha256, license, extractor,
+extractor_version}}`, where the content is one of four kinds:
+
+| Kind | Content | Trains |
+|---|---|---|
+| text | `text` | `pretrain` |
+| conversation | `messages`: `{role, content}` turns | `sft` |
+| preference | `messages` ending with the user's turn, `chosen`, `rejected` | `dpo`, `reward_model` |
+| feedback | `messages` ending with the assistant's turn, `label` (true or false) | `kto` |
+
+`id` is the SHA-256 of the source file's hash, the record's position
 in that file and its content. `source.path` is relative to the folder containing all the
 inputs, so the result does not depend on where the corpus is mounted. Shards are UTF-8
 JSONL with sorted keys and `\n` line endings, so the same input always produces the same
@@ -348,6 +367,21 @@ bytes. Text is normalised to NFC with `\n` line endings and no control character
   holding the content.
 - `I12` XML that declares entities is rejected with `unsafe_xml` (entity declarations are
   how XML bombs and local-file reads are built). This applies to DOCX parts as well.
+- `I13` JSON and JSONL in another tool's layout are read when the source names the layout;
+  a layout is never guessed. `alpaca`: `instruction` (with `input` on the next line) is
+  the user's turn and `output` the reply, with optional `system` and `history` of
+  [user, assistant] pairs; a table with those columns is read the same way. `sharegpt`:
+  `conversations` of `{from: human | gpt | system, value}`. `openai`: `messages` of
+  `{role, content}`, which is also the canonical layout. A mapping renames a layout's
+  fields. A ShareGPT turn by any other speaker (a tool call, a tool's result) is rejected
+  with `unsupported_role`: tool use is not read yet.
+- `I14` A record that also has `chosen` and `rejected` is a preference, and one that has
+  `label` is feedback, in every layout (Alpaca also accepts `output: [better, worse]`). A
+  record that states only half of this, or states it wrongly, is rejected with
+  `missing_field`, and one that states two things at once (a reply and a preference, or a
+  preference and a verdict) with `ambiguous_record`. It is never read as a plain
+  conversation, which would train on something the data does not say. The JSON and JSONL
+  extractors are version 2 for this reason.
 
 A file that yields no record gets exactly one whole-file rejection, which is what makes
 `I1` checkable.
@@ -606,7 +640,10 @@ pipeline on a tiny model in CI and to be the simplest correct example of the con
   that is not local is fetched from the Hugging Face Hub at the pinned commit.
 - `B11` Only installed code runs. `transformers` can replace layers of a loaded model with
   compiled kernels fetched from the Hub at run time; the backend switches that off, and
-  the rendered configuration says so (`hub_kernels: false`).
+  the rendered configuration says so (`hub_kernels: false`). The LLaMA-Factory backend
+  also switches off the kernels PyTorch compiles on first use on a GPU
+  (`TORCH_DISABLE_NATIVE_JIT=1`): they need a C compiler, and without one the first step
+  of training fails.
 - Text records are encoded with the tokenizer's own special-token rules. Conversations use
   the tokenizer's chat template when it has one, and plain `role: content` lines
   otherwise; the rendered configuration says which.
@@ -626,10 +663,10 @@ with it, and a LLaMA-Factory installed elsewhere can be named instead. The libra
 versions in use are therefore the ones LLaMA-Factory allows, and the reference backend is
 tested on those too.
 
-- Runs `pretrain` and `sft` stages on dense models with full training, LoRA or QLoRA, from
-  a local checkpoint directory or from the export of the stage before. It does not build a
-  model from a blueprint: the first stage of a `scratch` recipe belongs to a backend that
-  does, and later stages can run here.
+- Runs `pretrain`, `sft`, `dpo`, `kto` and `reward_model` stages on dense models with full
+  training, LoRA or QLoRA, from a local checkpoint directory or from the export of the
+  stage before. It does not build a model from a blueprint: the first stage of a `scratch`
+  recipe belongs to a backend that does, and later stages can run here.
 - `B12` The engine runs ahead of the core, so what counts is what has been reported. The
   backend follows the engine's per-step loss log and reports each step in order, and a
   checkpoint only once training has moved past it. When the core stops a run, the engine
@@ -637,9 +674,10 @@ tested on those too.
 - `B13` Data order is the core's (`D1`). Each launch is given one file holding the records
   of every remaining step in order, and the engine is told not to shuffle or pack. A
   record the stage kind cannot use is refused, never skipped, because a skipped record
-  would move every later one to a different step: `pretrain` takes text, `sft` takes
-  conversations of an optional system message followed by alternating user and assistant
-  turns (code `unsupported_record`).
+  would move every later one to a different step (code `unsupported_record`). Each stage
+  kind takes one kind of record (§5): `pretrain` text; `sft` conversations of an optional
+  system message followed by alternating user and assistant turns; `dpo` and
+  `reward_model` preferences; `kto` feedback.
 - `B14` A run resumed after a crash continues inside the engine's own checkpoint, with its
   optimizer and schedule state. A rollback (`B4`) starts the engine again from the last
   good checkpoint's weights at the lower learning rate, with a fresh optimizer, and the
@@ -647,26 +685,49 @@ tested on those too.
 - `B15` The engine is run offline, on one device, and only on local checkpoints. Stage
   `params.extra` passes any other LLaMA-Factory setting through as written, but may not
   change a setting the backend controls (data, order, steps, checkpoints, output).
+- `B16` A `dpo` or `kto` stage is measured against the model the stage started from, in
+  training and in evaluation. Left alone the engine uses whatever it was last started on:
+  after a rollback of a fully trained model that is a checkpoint, and in an evaluation it
+  is the model being evaluated, so every model would score the same. `eval_loss` is then
+  the stage's own loss, which at the starting point is a constant (ln 2 for DPO), and
+  `eval_accuracy` is the share of held-out pairs in which the chosen reply comes out
+  ahead. `params.pref_loss` selects the DPO variant (`sigmoid`, `hinge`, `ipo`,
+  `kto_pair`, `orpo`, `simpo`) and `params.pref_beta` its strength.
+- `B17` A `reward_model` stage produces a scorer: a model with a value head. Its export is
+  the whole model with the value head beside it (`value_head.safetensors`), and its
+  `eval_accuracy` is the share of held-out pairs it ranks correctly. No stage can follow
+  it (`unsupported_stage`): it is the end of its recipe.
+- PPO is not mapped. LLaMA-Factory 0.9.5 refuses to run it unless TRL is 0.9.6 or older,
+  while LLaMA-Factory itself requires TRL 0.18 or newer, so it cannot run in any
+  environment LLaMA-Factory installs into. When it can, the reward model it uses will be
+  pinned like a judge (§10.1).
 - Training tokens are counted from record content with the pinned tokenizer, without the
-  chat format's own tokens. `eval_loss` is the engine trainer's: the mean over batches of
-  each batch's loss per predicted token.
+  chat format's own tokens; a preference counts both replies. `eval_loss` for text and
+  conversations is the engine trainer's: the mean over batches of each batch's loss per
+  predicted token.
 - A LoRA or QLoRA export is merged by the engine into the full-precision base.
+- A pairwise loss falls towards zero as training succeeds, so a loss-spike factor (§9)
+  that suits language modelling can be too strict for a `reward_model` stage.
 
 **Tried against the real engine.** With LLaMA-Factory 0.9.5 on a CPU and models of two
 and four layers: `sft` stages with LoRA, with QLoRA (`bitsandbytes` 0.51) and with full
-training, and a `pretrain` stage with LoRA, were each trained, evaluated, promoted and
+training, a `pretrain` stage with LoRA, `dpo` and `reward_model` stages with LoRA and with
+full training, and a `kto` stage with LoRA, were each trained, evaluated, promoted and
 exported; a run resumed from the engine's checkpoint reproduced the losses of an unbroken
 run exactly; a rollback restarted from the right weights at half the learning rate; and a
 run stopped part-way left no engine process and only the checkpoints that had been
 reported. The engine was the one installed with the project, on Python 3.12, and it
 installs and starts on Python 3.14. `scripts/llamafactory_check.py` repeats all of this on
-any machine. Not tried: any GPU, `bf16` (the engine refuses it on a CPU), a real-size
-model, other versions of LLaMA-Factory. The automated tests use a stand-in for the
+any machine. On a CUDA GPU (GTX 1080 Ti, PyTorch 2.14.1) the first attempt failed at the
+first training step for want of a C compiler, which led to the switch in `B11`; a run
+with that switch has not been made yet. Not tried: `bf16` (the engine refuses it on a
+CPU), a real-size model, other versions of LLaMA-Factory. The automated tests use a stand-in for the
 engine's command line, so they do not catch a change in LLaMA-Factory itself.
 
 Limits: one device; no probe of peak memory (the engine does not report it); a training
-file holds every remaining step, so several epochs repeat the data on disk; reward
-modelling, PPO, DPO and KTO stages are not mapped yet.
+file holds every remaining step, so several epochs repeat the data on disk; a recipe has
+one dataset, so a `dpo` stage cannot yet follow an `sft` stage in the same recipe (it can
+start from that recipe's export); no PPO.
 
 | Use | Candidate | Licence | State |
 |---|---|---|---|

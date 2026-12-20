@@ -12,6 +12,18 @@ Canonical record, one JSON object per line, keys sorted::
 ``id`` is the SHA-256 of the source file's hash, the record's position in that file and
 its content, so it is unique per record and stable across runs.
 
+A record holds one of four kinds of content (``record_kind``)::
+
+    text          {"text": "..."}
+    conversation  {"messages": [{"role": "user", "content": "..."}, ...]}
+    preference    {"messages": [... ending with the user], "chosen": "...", "rejected": "..."}
+    feedback      {"messages": [... ending with the assistant], "label": true}
+
+A preference record is a prompt with a better and a worse reply (DPO, reward modelling); a
+feedback record is a conversation whose last reply is marked as wanted or unwanted (KTO).
+JSON and JSONL in the layouts other tools use are read by naming the layout,
+``Source(format="alpaca" | "sharegpt" | "openai")`` (I13).
+
 Extractors are plug-ins: ``EXTRACTORS`` maps a file suffix to an ``Extractor``. Three formats
 need an optional library (``pip install llmframework[formats]``): PDF (``pypdf``), XLSX
 (``openpyxl``) and XLS (``xlrd``). Without it the file is rejected as
@@ -58,7 +70,13 @@ class Source:
     license: str | None = None  # None → the shard is quarantined as ``unknown_license`` (I6)
     # Canonical field → field in the file. JSON, JSONL, CSV, XLSX, XLS: ``{"text": "body"}``.
     # XML: ``{"record": "entry", "text": "body"}`` (element names; both optional).
+    # With a ``format``, it renames that format's fields: ``{"instruction": "question"}``.
     mapping: Mapping[str, str] | None = None
+    # The layout of JSON and JSONL records, and of table rows for "alpaca". None: the
+    # canonical fields. "alpaca": instruction, input, output, system, history. "sharegpt":
+    # conversations of {from, value}. "openai": messages of {role, content}. Each may also
+    # carry chosen and rejected (a preference) or label (feedback).
+    format: str | None = None
 
 
 @dataclass(frozen=True)
@@ -68,7 +86,8 @@ class Rejection:
     # "malformed_json" | "not_an_object" | "missing_mapping" | "missing_field" | "needs_ocr" |
     # "unsupported_format" | "empty" | "undecodable" | "unreadable" | "malformed_pdf" |
     # "malformed_docx" | "malformed_xml" | "malformed_csv" | "malformed_spreadsheet" | "unsafe_xml" |
-    # "too_large" | "encrypted" | "extractor_unavailable" | "needs_conversion"
+    # "too_large" | "encrypted" | "extractor_unavailable" | "needs_conversion" |
+    # "unsupported_role" | "ambiguous_record"
     reason: str
 
 
@@ -85,8 +104,8 @@ class Reject(Exception):
     """Raised by an extractor to reject a whole file; the argument is the reason code."""
 
 
-# An extractor yields (locator, payload, reason): a payload ({"text": ...} or
-# {"messages": ...}) for a record, or a reason code for an item it rejects.
+# An extractor yields (locator, payload, reason): a payload (the content of a record, in
+# one of the four kinds above) for a record, or a reason code for an item it rejects.
 Item = tuple[str | None, Mapping[str, Any] | None, str | None]
 
 
@@ -183,22 +202,52 @@ def _html(path: Path, source: Source) -> Iterator[Item]:
     yield None, {"text": "\n".join(line for line in lines if line)}, None
 
 
-def _map_object(item: Any, mapping: Mapping[str, str] | None) -> tuple[Mapping[str, Any] | None, str | None]:
-    """Turn one JSON object into a payload, or say why not. The content field is never guessed (I5)."""
+FORMATS = ("alpaca", "sharegpt", "openai")
+# The fields each layout reads, by the names ``Source.mapping`` uses for them.
+_FORMAT_FIELDS: Mapping[str | None, tuple[str, ...]] = {
+    None: ("text", "messages", "chosen", "rejected", "label"),
+    "openai": ("messages", "chosen", "rejected", "label"),
+    "alpaca": ("instruction", "input", "output", "system", "history", "chosen", "rejected", "label"),
+    "sharegpt": ("conversations", "system", "chosen", "rejected", "label"),
+}
+_SHAREGPT_ROLES = {"human": "user", "gpt": "assistant", "system": "system"}
+_ABSENT: Any = object()
+Payload = tuple[Mapping[str, Any] | None, str | None]
+
+
+def _map_object(item: Any, source: Source) -> Payload:
+    """Turn one JSON object into a payload, or say why not. The content field is never
+    guessed (I5): it is a canonical field, a field the mapping names, or a field of the
+    layout the source declares (I13)."""
     if not isinstance(item, Mapping):
         return None, "not_an_object"
-    fields = dict(mapping) if mapping else {"text": "text", "messages": "messages"}
+    mapping, layout = source.mapping, source.format
+    if layout is None:  # a mapping replaces the canonical names: only what it names is read
+        fields = dict(mapping) if mapping else {name: name for name in _FORMAT_FIELDS[None]}
+    else:  # a mapping renames fields of the layout
+        fields = {**{name: name for name in _FORMAT_FIELDS[layout]}, **dict(mapping or {})}
+
+    def get(name: str) -> Any:
+        field = fields.get(name)
+        value = item.get(field, _ABSENT) if field is not None else _ABSENT
+        return _ABSENT if value is None else value  # a null is a field that is not there
+
+    if layout == "alpaca":
+        return _alpaca(get)
+    if layout == "sharegpt":
+        return _sharegpt(get)
     for canonical in ("text", "messages"):
-        field = fields.get(canonical)
-        if field is None or field not in item:
+        value = get(canonical)
+        if value is _ABSENT or (canonical == "text" and layout == "openai"):
             continue
-        value = item[field]
         if canonical == "text" and isinstance(value, str):
             return {"text": value}, None
         if canonical == "messages" and _is_messages(value):
-            return {"messages": [{"role": m["role"], "content": m["content"]} for m in value]}, None
+            messages = [{"role": m["role"], "content": m["content"]} for m in value]
+            replies = [_reply(get(name), "role", "content", ("assistant",)) for name in ("chosen", "rejected")]
+            return _outcome(messages, *replies, get("label"))
         return None, "missing_field"  # present, but not usable content
-    return None, "missing_field" if mapping else "missing_mapping"
+    return None, "missing_field" if mapping or layout else "missing_mapping"
 
 
 def _is_messages(value: Any) -> bool:
@@ -212,6 +261,103 @@ def _is_messages(value: Any) -> bool:
     )
 
 
+def _reply(value: Any, role_key: str, content_key: str, assistant: Sequence[str]) -> Any:
+    """A candidate reply as text: it may be given as a string or as an assistant's message.
+    Anything else is returned as it is, to be refused."""
+    if isinstance(value, Mapping) and value.get(role_key) in assistant and isinstance(value.get(content_key), str):
+        return value[content_key]
+    return value
+
+
+def _outcome(messages: list[dict[str, str]], chosen: Any, rejected: Any, label: Any) -> Payload:
+    """A conversation, with what makes it a preference (a better and a worse reply) or
+    feedback (a verdict on its last reply) when the record has that."""
+    if chosen is _ABSENT and rejected is _ABSENT and label is _ABSENT:
+        return {"messages": messages}, None
+    if label is not _ABSENT:
+        if chosen is not _ABSENT or rejected is not _ABSENT:
+            return None, "ambiguous_record"
+        return ({"messages": messages, "label": label}, None) if isinstance(label, bool) else (None, "missing_field")
+    if all(isinstance(reply, str) and reply.strip() for reply in (chosen, rejected)):
+        return {"messages": messages, "chosen": chosen, "rejected": rejected}, None
+    return None, "missing_field"
+
+
+def _alpaca(get: Callable[[str], Any]) -> Payload:
+    """Alpaca: ``instruction`` (with ``input`` on the next line) is the user's turn and
+    ``output`` the reply; ``history`` holds earlier [user, assistant] pairs. A preference
+    has ``chosen`` and ``rejected``, or an ``output`` of [better, worse], and no reply."""
+    instruction, extra, output = get("instruction"), get("input"), get("output")
+    system, history = get("system"), get("history")
+    parts = [part for part in (instruction, extra) if part is not _ABSENT]
+    if instruction is _ABSENT or not all(isinstance(part, str) for part in parts):
+        return None, "missing_field"
+    messages: list[dict[str, str]] = []
+    if system is not _ABSENT:
+        if not isinstance(system, str):
+            return None, "missing_field"
+        if system:
+            messages.append({"role": "system", "content": system})
+    if history is not _ABSENT:
+        pairs = history if isinstance(history, list) else None
+        if pairs is None or not all(
+            isinstance(pair, (list, tuple)) and len(pair) == 2 and all(isinstance(turn, str) for turn in pair)
+            for pair in pairs
+        ):
+            return None, "missing_field"
+        for asked, answered in pairs:
+            messages += [{"role": "user", "content": asked}, {"role": "assistant", "content": answered}]
+    messages.append({"role": "user", "content": "\n".join(part for part in parts if part)})
+    chosen, rejected = get("chosen"), get("rejected")
+    if isinstance(output, list):  # the older layout of a preference: [better, worse]
+        if len(output) != 2 or chosen is not _ABSENT or rejected is not _ABSENT:
+            return None, "ambiguous_record" if len(output) == 2 else "missing_field"
+        chosen, rejected, output = output[0], output[1], _ABSENT
+    if chosen is not _ABSENT or rejected is not _ABSENT:
+        if output is not _ABSENT and output != "":
+            return None, "ambiguous_record"  # a reply as well as a better and a worse one
+        return _outcome(messages, chosen, rejected, get("label"))
+    if not isinstance(output, str) or not output:
+        return None, "missing_field"
+    messages.append({"role": "assistant", "content": output})
+    return _outcome(messages, _ABSENT, _ABSENT, get("label"))
+
+
+def _sharegpt(get: Callable[[str], Any]) -> Payload:
+    """ShareGPT: ``conversations`` of ``{"from": "human" | "gpt" | "system", "value": ...}``."""
+    turns, system = get("conversations"), get("system")
+    if not isinstance(turns, list) or not turns or not all(
+        isinstance(turn, Mapping) and isinstance(turn.get("from"), str) and isinstance(turn.get("value"), str)
+        for turn in turns
+    ):
+        return None, "missing_field"
+    if any(turn["from"] not in _SHAREGPT_ROLES for turn in turns):
+        return None, "unsupported_role"  # e.g. function_call, observation: tool use is not read yet
+    messages = [{"role": _SHAREGPT_ROLES[turn["from"]], "content": turn["value"]} for turn in turns]
+    if system is not _ABSENT:
+        if not isinstance(system, str):
+            return None, "missing_field"
+        if system and messages[0]["role"] != "system":
+            messages.insert(0, {"role": "system", "content": system})
+    replies = [_reply(get(name), "from", "value", ("gpt",)) for name in ("chosen", "rejected")]
+    return _outcome(messages, *replies, get("label"))
+
+
+def record_kind(record: Mapping[str, Any]) -> str:
+    """What a canonical record holds: "text", "conversation", "preference" or "feedback"."""
+    if "messages" not in record:
+        return "text"
+    return "preference" if "chosen" in record else "feedback" if "label" in record else "conversation"
+
+
+def record_text(record: Mapping[str, Any]) -> str:
+    """Everything a model would read of a record, as one text: for counting, not training."""
+    if "text" in record:
+        return record["text"]
+    parts = [message["content"] for message in record.get("messages", ())]
+    return "\n".join(parts + [record[key] for key in ("chosen", "rejected") if isinstance(record.get(key), str)])
+
+
 def _json(path: Path, source: Source) -> Iterator[Item]:
     try:
         document = json.loads(_decode(path.read_bytes()))
@@ -219,7 +365,7 @@ def _json(path: Path, source: Source) -> Iterator[Item]:
         raise Reject("malformed_json") from None
     items = document if isinstance(document, list) else [document]
     for number, item in enumerate(items, start=1):
-        payload, reason = _map_object(item, source.mapping)
+        payload, reason = _map_object(item, source)
         yield f"item {number}", payload, reason
 
 
@@ -233,7 +379,7 @@ def _jsonl(path: Path, source: Source) -> Iterator[Item]:
             except ValueError:  # includes UnicodeDecodeError
                 yield f"line {number}", None, "malformed_json"
                 continue
-            payload, reason = _map_object(item, source.mapping)
+            payload, reason = _map_object(item, source)
             yield f"line {number}", payload, reason
 
 
@@ -373,11 +519,15 @@ def _doc(path: Path, source: Source) -> Iterator[Item]:
 # ---- Tables: CSV, TSV, XLSX, XLS ------------------------------------------------------
 
 
-def _content_column(header: Sequence[str], mapping: Mapping[str, str] | None) -> str | None:
-    """Why a table with this header cannot be read, or None if it can (I9)."""
+def _content_column(header: Sequence[str], source: Source) -> str | None:
+    """Why a table with this header cannot be read, or None if it can (I9). A table holds
+    text, or Alpaca's columns; the other layouts nest their content, which a cell cannot."""
+    mapping = source.mapping
+    if source.format == "alpaca":
+        return None if (mapping or {}).get("instruction", "instruction") in header else "missing_field"
     wanted = mapping.get("text") if mapping else "text"
-    if wanted is None or wanted not in header:
-        return "missing_field" if mapping else "missing_mapping"
+    if source.format is not None or wanted is None or wanted not in header:
+        return "missing_field" if mapping or source.format else "missing_mapping"
     return None
 
 
@@ -390,13 +540,15 @@ def _table_rows(rows: Iterator[Sequence[Any]], source: Source, where: str = "") 
             continue
         if header is None:
             header = [str(cell).strip() for cell in cells]
-            problem = _content_column(header, source.mapping)
+            problem = _content_column(header, source)
             if problem:
                 yield (where.strip() or None), None, problem
                 return
             continue
         item = {name: cell for name, cell in zip(header, cells) if name}
-        payload, reason = _map_object(item, source.mapping)
+        if source.format == "alpaca":  # an empty cell is a field that is not there
+            item = {name: cell for name, cell in item.items() if cell != ""}
+        payload, reason = _map_object(item, source)
         yield f"{where}row {number}", payload, reason
 
 
@@ -468,9 +620,10 @@ EXTRACTORS: dict[str, Extractor] = {
     ".markdown": _TEXT,
     ".html": _HTML,
     ".htm": _HTML,
-    ".json": Extractor("json", lambda: "1", _json),
-    ".jsonl": Extractor("jsonl", lambda: "1", _jsonl),
-    ".ndjson": Extractor("jsonl", lambda: "1", _jsonl),
+    # Version 2 reads chosen, rejected and label beside messages, which version 1 ignored.
+    ".json": Extractor("json", lambda: "2", _json),
+    ".jsonl": Extractor("jsonl", lambda: "2", _jsonl),
+    ".ndjson": Extractor("jsonl", lambda: "2", _jsonl),
     ".pdf": Extractor("pdf", _library_version("pypdf"), _pdf),
     ".docx": Extractor("docx", lambda: "1", _docx),
     ".doc": Extractor("doc", lambda: "1", _doc),
@@ -494,12 +647,14 @@ def _expand(sources: Sequence[Source]) -> list[Source]:
         # No licence is recorded as UNKNOWN and quarantined (I6); a wrong one is an error (M7).
         blank = source.license is None or not str(source.license).strip()
         license_id = UNKNOWN_LICENSE if blank else canonical_license(source.license)
+        if source.format is not None and source.format not in FORMATS:
+            raise ValueError(f"unknown format {source.format!r}: it is one of {', '.join(FORMATS)}")
         found = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
         for file in found:
             key = os.path.normcase(os.path.abspath(file))
             if key in files:
                 raise ValueError(f"{file} is listed more than once")
-            files[key] = Source(Path(os.path.abspath(file)), license_id, source.mapping)
+            files[key] = Source(Path(os.path.abspath(file)), license_id, source.mapping, source.format)
     return list(files.values())
 
 

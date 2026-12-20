@@ -16,6 +16,9 @@ The engine trains; the core still decides (§12):
 - **Rollback** starts the engine again from the last good checkpoint's weights at the
   lower learning rate, with a fresh optimizer and schedule. **Resume** after a crash uses
   the engine's own exact resume.
+- **Preference stages** (``dpo``, ``kto``) are measured against the model the stage
+  started from, in training and in evaluation, whatever checkpoint the engine was last
+  started on. A ``reward_model`` stage produces a scorer: a model with a value head.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 from llmframework.backends.base import COMMON_PARAMS, Batches, Event, ProbeResult, TrainState, stage_method, tree_sha256
 from llmframework.backends.reference import _tokenizer_file, describe_directory, describe_tokenizer_file
 from llmframework.errors import BackendError, PreflightError
+from llmframework.ingest import record_kind, record_text
 from llmframework.licenses import canonical_license
 from llmframework.manifest import sha256_file
 from llmframework.recipe import CheckpointInfo, Recipe, TokenizerInfo
@@ -47,7 +51,12 @@ OUTPUT_NAME = "llamafactory.log"  # everything the engine printed
 POLL_SECONDS = 0.2
 EVAL_BATCH = 8
 
-ENGINE_STAGE = {"pretrain": "pt", "sft": "sft"}
+ENGINE_STAGE = {"pretrain": "pt", "sft": "sft", "dpo": "dpo", "kto": "kto", "reward_model": "rm"}
+# The kind of record (``ingest.record_kind``) each stage kind trains on.
+STAGE_RECORDS = {"pretrain": "text", "sft": "conversation", "dpo": "preference", "kto": "feedback",
+                 "reward_model": "preference"}  # fmt: skip
+PREFERENCE_LOSSES = ("sigmoid", "hinge", "ipo", "kto_pair", "orpo", "simpo")  # "sigmoid" is DPO itself
+VALUE_HEAD = "value_head.safetensors"  # what makes a checkpoint a reward model
 DECAYS = ("cosine", "linear", "constant")
 PRECISIONS = {"bf16": {"bf16": True}, "fp16": {"fp16": True}, "fp32": {}}
 DEFAULT_LEARNING_RATE = {"full": 1.0e-5, "lora": 1.0e-4, "qlora": 1.0e-4}
@@ -67,6 +76,8 @@ STAGE_PARAMS: Mapping[str, Any] = {
     "quantization_bit": 4,  # qlora only: 4 or 8
     "precision": "bf16",  # bf16 | fp16 | fp32
     "template": None,  # the engine's name for the chat format; None: read from the tokenizer
+    "pref_loss": "sigmoid",  # dpo only: one of PREFERENCE_LOSSES
+    "pref_beta": 0.1,  # dpo and kto: how strongly the reference model holds the result back
     # Any other LLaMA-Factory setting, passed on as written (e.g. {"use_dora": true}). It
     # may not change a setting this backend controls.
     "extra": None,
@@ -97,33 +108,73 @@ def conversation(record: Mapping[str, Any]) -> list[dict[str, str]] | None:
     return [{"role": m["role"], "content": m["content"]} for m in messages]
 
 
+def prompt(record: Mapping[str, Any]) -> list[dict[str, str]] | None:
+    """The record's messages if they are a prompt the engine can train a preference on:
+    an optional system message, then user and assistant turns ending with the user."""
+    messages = record.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return None
+    if not all(isinstance(m, Mapping) and isinstance(m.get("content"), str) for m in messages):
+        return None
+    if messages[-1].get("role") != "user":
+        return None
+    if len(messages) == 1 or (len(messages) == 2 and messages[0].get("role") == "system"):
+        return [{"role": m["role"], "content": m["content"]} for m in messages]
+    earlier = conversation({"messages": messages[:-1]})
+    return None if earlier is None else earlier + [{"role": "user", "content": messages[-1]["content"]}]
+
+
+_WANTED = {
+    "text": "text",
+    "conversation": "a conversation: an optional system message, then user and assistant turns in alternation",
+    "preference": "a preference: a prompt ending with the user's turn, with a chosen and a rejected reply",
+    "feedback": "feedback: a conversation ending with the assistant's turn, marked wanted or unwanted",
+}
+
+
+def _row(wanted: str, record: Mapping[str, Any]) -> dict[str, Any] | None:
+    """``record`` as the engine reads it, or None if it is not the kind of record wanted."""
+    if record_kind(record) != wanted:
+        return None
+    if wanted == "text":
+        return {"text": record["text"]} if isinstance(record.get("text"), str) else None
+    if wanted == "preference":
+        messages = prompt(record)
+        if messages is None or not all(isinstance(record.get(key), str) for key in ("chosen", "rejected")):
+            return None
+        return {"messages": messages,
+                "chosen": {"role": "assistant", "content": record["chosen"]},
+                "rejected": {"role": "assistant", "content": record["rejected"]}}  # fmt: skip
+    messages = conversation(record)
+    if messages is None:
+        return None
+    if wanted == "feedback":
+        return {"messages": messages, "label": record["label"]} if isinstance(record.get("label"), bool) else None
+    return {"messages": messages}
+
+
 def dataset_files(kind: str, name: str, records: Iterable[Mapping[str, Any]], directory: Path) -> int:
     """Write ``records`` as the dataset ``name`` in the engine's layout; returns how many.
 
-    Raises ``PreflightError(unsupported_record)`` for a record the stage kind cannot use:
-    a pretrain stage trains on text, a supervised stage on conversations.
+    Raises ``PreflightError(unsupported_record)`` for a record the stage kind cannot use
+    (``STAGE_RECORDS``): the engine would drop it, and every later record would then fall
+    in a different step.
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    count = 0
+    wanted, count = STAGE_RECORDS[kind], 0
     with open(directory / f"{name}.jsonl", "w", encoding="utf-8", newline="\n") as out:
         for record in records:
-            if kind == "pretrain":
-                row = {"text": record["text"]} if isinstance(record.get("text"), str) else None
-            else:
-                messages = conversation(record)
-                row = None if messages is None else {"messages": messages}
+            row = _row(wanted, record)
             if row is None:
-                wanted = "text" if kind == "pretrain" else (
-                    "a conversation: an optional system message, then user and assistant turns in alternation")
                 raise PreflightError(
                     f"record {record.get('id', count)} cannot be used by a {kind} stage on LLaMA-Factory, "
-                    f"which needs {wanted}",
+                    f"which needs {_WANTED[wanted]}",
                     codes=["unsupported_record"],
-                )  # fmt: skip
+                )
             out.write(json.dumps(row, ensure_ascii=False) + "\n")
             count += 1
-    if kind == "pretrain":
+    if wanted == "text":
         entry: dict[str, Any] = {"file_name": f"{name}.jsonl", "columns": {"prompt": "text"}}
     else:
         entry = {
@@ -133,6 +184,11 @@ def dataset_files(kind: str, name: str, records: Iterable[Mapping[str, Any]], di
             "tags": {"role_tag": "role", "content_tag": "content", "user_tag": "user",
                      "assistant_tag": "assistant", "system_tag": "system"},
         }  # fmt: skip
+        if wanted == "preference":
+            entry["ranking"] = True
+            entry["columns"].update(chosen="chosen", rejected="rejected")
+        elif wanted == "feedback":
+            entry["columns"]["kto_tag"] = "label"
     info = directory / "dataset_info.json"
     known = json.loads(info.read_text(encoding="utf-8")) if info.is_file() else {}
     known[name] = entry
@@ -156,10 +212,11 @@ def default_command() -> list[str]:
     return ["llamafactory-cli"]
 
 
-def error_text(output: str, limit: int = 1500) -> str:
+def error_text(output: str, limit: int = 3000) -> str:
     """The part of the engine's output that says why it failed: its last traceback, up to
     the line naming the exception. What a program printed normally is often written out
-    after the traceback, so the end of the output is not always the error."""
+    after the traceback, so the end of the output is not always the error. A long
+    traceback keeps both ends: where the engine was, and what finally went wrong."""
     start = output.rfind("Traceback (most recent call last)")
     if start < 0:
         return output.strip()[-limit:]
@@ -169,7 +226,10 @@ def error_text(output: str, limit: int = 1500) -> str:
         block.append(line)
         if line and not line[0].isspace():  # the exception itself ends the traceback
             break
-    return "\n".join(block)[-limit:]
+    text = "\n".join(block)
+    if len(text) <= limit:
+        return text
+    return text[: limit // 3] + "\n  [...]\n" + text[-(limit - limit // 3):]
 
 
 def _stop(process: subprocess.Popen) -> None:
@@ -223,6 +283,9 @@ class LlamaFactoryBackend:
             "HF_HUB_OFFLINE": "1",  # only local files: nothing is downloaded
             "HF_DATASETS_OFFLINE": "1",
             "USE_HUB_KERNELS": "NO",  # B11: only installed code runs
+            # B11: nothing is compiled at run time. On a GPU, PyTorch hands some operations
+            # to kernels it compiles on first use, which fails where there is no C compiler.
+            "TORCH_DISABLE_NATIVE_JIT": "1",
             "WANDB_DISABLED": "true",
             "PYTHONUTF8": "1",
             **({} if gpu is None else {"CUDA_VISIBLE_DEVICES": str(gpu)}),
@@ -234,7 +297,7 @@ class LlamaFactoryBackend:
     # ------------------------------------------------------------------ describing
 
     def capabilities(self) -> frozenset[str]:
-        return frozenset({"base", "scratch", "dense", "full", "lora", "qlora", "pretrain", "sft"})
+        return frozenset({"base", "scratch", "dense", "full", "lora", "qlora", *ENGINE_STAGE})
 
     def versions(self) -> Mapping[str, str]:
         """What the engine reports about itself (``llamafactory-cli env``)."""
@@ -311,6 +374,13 @@ class LlamaFactoryBackend:
             problems.append(("unsupported_stage", f"the LLaMA-Factory backend does not run {stage.get('kind')} stages"))
         if stage.get("position_extension"):
             problems.append(("unsupported_stage", "the LLaMA-Factory backend cannot extend positions"))
+        if origin is not None and (Path(origin) / VALUE_HEAD).is_file():
+            problems.append(("unsupported_stage", "the stage before this one produced a reward model, which scores "
+                                                  "replies and is not a model to go on training"))  # fmt: skip
+        kind = stage.get("kind")
+        for key, kinds in (("pref_loss", ("dpo",)), ("pref_beta", ("dpo", "kto"))):
+            if key in params and kind not in kinds:
+                problems.append(("invalid_param", f"params.{key} applies to {' and '.join(kinds)} stages only"))
 
         schedule = recipe.init.get("schedule") or {}
         settings = {key: params.get(key, default) for key, default in STAGE_PARAMS.items()}
@@ -335,6 +405,9 @@ class LlamaFactoryBackend:
         number("lora_rank", 1, whole=True)
         number("lora_alpha", 0.0, strict=True)
         number("lora_dropout", 0.0)
+        number("pref_beta", 0.0, strict=True)
+        if settings["pref_loss"] not in PREFERENCE_LOSSES:
+            problems.append(("invalid_param", f"params.pref_loss must be one of {', '.join(PREFERENCE_LOSSES)}"))
         if settings["decay"] not in DECAYS:
             problems.append(("invalid_param", f"params.decay must be one of {', '.join(DECAYS)}"))
         if settings["precision"] not in PRECISIONS:
@@ -371,6 +444,10 @@ class LlamaFactoryBackend:
                 del settings[key]
         if method != "qlora":
             del settings["quantization_bit"]
+        if kind != "dpo":
+            del settings["pref_loss"]
+        if kind not in ("dpo", "kto"):
+            del settings["pref_beta"]
         resolved = {"kind": stage["kind"], "method": method, "seed": recipe.init.get("seed", 0),
                     "max_seq_len": stage["max_seq_len"], "model": model, **settings}  # fmt: skip
         resolved["engine"] = engine = self._engine_config(resolved)
@@ -415,6 +492,9 @@ class LlamaFactoryBackend:
                           lora_dropout=settings["lora_dropout"], lora_target=settings["lora_targets"])  # fmt: skip
         if method == "qlora":
             config.update(quantization_bit=settings["quantization_bit"], quantization_method="bnb")
+        for key in ("pref_loss", "pref_beta"):
+            if key in settings:
+                config[key] = settings[key]
         return config
 
     def render(self, recipe: Recipe, stage: Mapping[str, Any], out_dir: Path, *,
@@ -444,6 +524,22 @@ class LlamaFactoryBackend:
             return {"model_name_or_path": str(checkpoint)}
         return {"model_name_or_path": str(model_dir), "adapter_name_or_path": str(checkpoint),
                 "create_new_adapter": False}  # fmt: skip
+
+    @staticmethod
+    def _reference(settings: Mapping[str, Any], model_dir: Path, *, training: bool) -> dict[str, Any]:
+        """The model a preference stage is measured against: the one the stage started from.
+
+        Left to itself the engine takes whatever it was last started on, which after a
+        rollback of a fully trained model is a checkpoint, and in an evaluation is the
+        model being evaluated, so that every evaluation gives the same loss. With an
+        adapter, training already uses the model without its adapter, which is the start.
+        """
+        if settings["kind"] not in ("dpo", "kto") or (training and settings["method"] != "full"):
+            return {}
+        reference: dict[str, Any] = {"ref_model": str(model_dir)}
+        if settings["method"] == "qlora":
+            reference["ref_model_quantization_bit"] = settings["quantization_bit"]
+        return reference
 
     def _spawn(self, action: str, config: Path, output: Path) -> subprocess.Popen:
         group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
@@ -502,8 +598,7 @@ class LlamaFactoryBackend:
         def count(records: Iterable[Mapping[str, Any]]) -> int:
             total = 0
             for record in records:
-                text = record["text"] if "text" in record else "\n".join(m["content"] for m in record["messages"])
-                total += min(len(tokenizer.encode(text).ids), limit)
+                total += min(len(tokenizer.encode(record_text(record)).ids), limit)
             return total
 
         return count
@@ -559,6 +654,7 @@ class LlamaFactoryBackend:
         launch = {
             **settings["engine"],
             **self._weights(settings, model_dir, began_from),
+            **self._reference(settings, model_dir, training=True),
             "do_train": True,
             "dataset_dir": str(segment / "data"),
             "dataset": "train",
@@ -584,7 +680,8 @@ class LlamaFactoryBackend:
 
         def sealed(checkpoint: Path, step: int, trainer_state: bool = True) -> str:
             meta = {"spec": 1, "backend": NAME, "recipe": recipe.hash, "stage": stage["name"], "step": step,
-                    "method": settings["method"], "template": settings["template"], "lr_scale": start.lr_scale,
+                    "kind": stage["kind"], "method": settings["method"], "template": settings["template"],
+                    "lr_scale": start.lr_scale,
                     "segment_start": first, "began_from": None if began_from is None else str(began_from),
                     "trainer_state": trainer_state, "base": base}  # fmt: skip
             return str(self._seal(checkpoint, model_dir, meta))
@@ -646,15 +743,20 @@ class LlamaFactoryBackend:
 
     def evaluate(self, recipe: Recipe, stage: Mapping[str, Any], checkpoint: Path | None,
                  records: Iterable[dict], *, origin: Path | None = None) -> Mapping[str, float]:  # fmt: skip
-        """``eval_loss`` as the engine's trainer computes it: the mean over batches of each
-        batch's loss per predicted token."""
+        """``eval_loss`` as the engine's trainer computes it: for text and conversations,
+        the mean over batches of each batch's loss per predicted token; for a preference
+        stage, the stage's own loss against the model it started from, which is the same
+        number for every starting point (ln 2 for DPO). ``eval_accuracy``, for preferences,
+        is the share of pairs in which the chosen reply comes out ahead."""
         settings = self._settings(recipe, stage, origin)
         with tempfile.TemporaryDirectory(prefix="llmframework-eval-") as work:
             work = Path(work)
             count = dataset_files(stage["kind"], "eval", records, work / "data")
+            model_dir = self._model_dir(recipe, origin)
             config = _write_json(work / "eval.yaml", {
                 **settings["engine"],
-                **self._weights(settings, self._model_dir(recipe, origin), checkpoint),
+                **self._weights(settings, model_dir, checkpoint),
+                **self._reference(settings, model_dir, training=False),
                 "do_train": False,
                 "do_eval": True,
                 "dataset_dir": str(work / "data"),
@@ -665,15 +767,20 @@ class LlamaFactoryBackend:
             })  # fmt: skip
             self._finish("train", config, work / OUTPUT_NAME, f"evaluating stage {stage['name']}")
             try:
-                loss = float(json.loads((work / "out" / "eval_results.json").read_text(encoding="utf-8"))["eval_loss"])
+                results = json.loads((work / "out" / "eval_results.json").read_text(encoding="utf-8"))
+                metrics = {"eval_loss": float(results["eval_loss"]), "eval_records": float(count)}
             except (OSError, ValueError, KeyError, TypeError) as error:
                 raise BackendError("LLaMA-Factory finished an evaluation without reporting eval_loss",
                                    codes=["engine_failed"]) from error  # fmt: skip
-        return {"eval_loss": loss, "eval_records": float(count)}
+            for name in ("eval_accuracy", "eval_rewards/accuracies"):  # a reward model's, a preference stage's
+                if isinstance(results.get(name), (int, float)):
+                    metrics["eval_accuracy"] = float(results[name])
+        return metrics
 
     def export(self, checkpoint: Path, out_dir: Path, *, license: str | None = None) -> CheckpointInfo:
         """Write a self-contained ``transformers`` checkpoint: an adapter is merged into its
-        full-precision base by the engine. The result has no licence unless one is given."""
+        full-precision base by the engine. A reward model keeps its value head beside the
+        merged model. The result has no licence unless one is given."""
         checkpoint, out_dir = Path(checkpoint), Path(out_dir)
         license = None if license is None else canonical_license(license)  # M7
         meta = self._meta(checkpoint)
@@ -691,13 +798,18 @@ class LlamaFactoryBackend:
                     config["template"] = meta["template"]
                 self._finish("export", _write_json(Path(work) / "export.yaml", config), Path(work) / OUTPUT_NAME,
                              f"merging the adapter of stage {meta['stage']}")  # fmt: skip
-        for name in _TOKENIZER_FILES:
+        for name in (*_TOKENIZER_FILES, VALUE_HEAD):
             if (checkpoint / name).is_file() and not (out_dir / name).is_file():
                 shutil.copyfile(checkpoint / name, out_dir / name)
+        if meta.get("kind") == "reward_model" and not (out_dir / VALUE_HEAD).is_file():
+            raise BackendError(f"the reward model checkpoint {checkpoint} has no value head ({VALUE_HEAD})",
+                               codes=["engine_failed"])  # fmt: skip
         front = f"---\nlicense: {license}\n---\n\n" if license else ""
         base = meta["base"]
         lines = [
-            f"Produced by llmframework ({NAME} backend).",
+            f"Produced by llmframework ({NAME} backend)."
+            + (" A reward model: it scores a reply, with the value head in " + VALUE_HEAD + "."
+               if meta.get("kind") == "reward_model" else ""),
             "",
             f"- recipe: `{meta['recipe']}`",
             f"- stage: `{meta['stage']}`, step {meta['step']}, method `{meta['method']}`",
@@ -714,5 +826,5 @@ _PER_LAUNCH = frozenset({
     "dataset_dir", "dataset", "eval_dataset", "output_dir", "overwrite_output_dir", "resume_from_checkpoint",
     "max_steps", "num_train_epochs", "per_device_train_batch_size", "per_device_eval_batch_size", "learning_rate",
     "logging_steps", "save_strategy", "save_steps", "save_only_model", "max_samples", "streaming", "val_size",
-    "export_dir",
+    "export_dir", "ref_model", "ref_model_adapters", "ref_model_quantization_bit",
 })  # fmt: skip

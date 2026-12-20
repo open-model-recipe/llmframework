@@ -1,4 +1,4 @@
-"""The LLaMA-Factory backend (SPEC §12.2, B12–B15).
+"""The LLaMA-Factory backend (SPEC §12.2, B12–B17).
 
 LLaMA-Factory itself is not needed: ``standin_llamafactory.py`` is started in its place,
 as a separate program, and behaves as LLaMA-Factory does at the boundary the backend
@@ -23,6 +23,7 @@ from llmframework.backends.llamafactory import (  # noqa: E402
     conversation,
     default_command,
     error_text,
+    prompt,
 )
 from llmframework.dataloader import DeterministicLoader  # noqa: E402
 from llmframework.errors import BackendError, PreflightError, ResumeError  # noqa: E402
@@ -39,6 +40,11 @@ CHATS = [[{"role": "user", "content": f"what does the {animal} do on day {day}?"
           {"role": "assistant", "content": f"the {animal} sleeps on day {day}"}]
          for animal in ANIMALS for day in range(8)]  # fmt: skip
 TEXTS = [f"the {animal} sat on mat number {number}" for animal in ANIMALS for number in range(8)]
+# A preference: the question, the real answer and a wrong one. Feedback: the question
+# with one of the two, marked as wanted or not.
+PAIRS = [{"messages": chat[:1], "chosen": chat[1]["content"], "rejected": "the day is unknown"} for chat in CHATS]
+FEEDBACK = [{"messages": [pair["messages"][0], {"role": "assistant", "content": pair["chosen" if index % 2 else "rejected"]}],
+             "label": bool(index % 2)} for index, pair in enumerate(PAIRS)]  # fmt: skip
 
 
 def ingest(directory, name, rows):
@@ -75,6 +81,10 @@ def world(tmp_path_factory):
         chats_eval, chats_eval_root = ingest(home, "chats-eval", [{"messages": chat} for chat in CHATS[48:]])
         texts, texts_root = ingest(home, "texts", [{"text": text} for text in TEXTS[:48]])
         texts_eval, texts_eval_root = ingest(home, "texts-eval", [{"text": text} for text in TEXTS[48:]])
+        pairs, pairs_root = ingest(home, "pairs", PAIRS[:48])
+        pairs_eval, pairs_eval_root = ingest(home, "pairs-eval", PAIRS[48:])
+        feedback, feedback_root = ingest(home, "feedback", FEEDBACK[:48])
+        feedback_eval, feedback_eval_root = ingest(home, "feedback-eval", FEEDBACK[48:])
 
     info = backend_for(World, "describe").describe_checkpoint("local/tiny", "")
     World.recipe = {
@@ -345,6 +355,128 @@ def test_a_failure_quotes_the_engines_exception_not_whatever_it_printed_last():
     quoted = error_text(output)
     assert quoted.startswith("Traceback") and quoted.endswith("ImportError: bitsandbytes>=0.39.0 is required")
     assert error_text("no traceback here\nexit") == "no traceback here\nexit"
+    frames = "".join(f'  File "f{n}.py", line {n}, in call\n    step{n}()\n' for n in range(200))
+    quoted = error_text("Traceback (most recent call last):\n" + frames + "RuntimeError: no compiler\n", limit=600)
+    assert len(quoted) < 700 and "f0.py" in quoted and "f199.py" in quoted and quoted.endswith("RuntimeError: no compiler")
+
+
+# ------------------------------------------------------------------ preferences and feedback
+
+def other(world, name, kind, data, doc=None, **stage):
+    """One stage of another kind, on the dataset that kind trains on."""
+    doc = copy.deepcopy(doc or changed(world, kind=kind, **stage))
+    train, root = getattr(world, data), getattr(world, f"{data}_root")
+    doc["data"]["manifest"] = train.id
+    backend = backend_for(world, name)
+    return run_stage(parse_recipe(doc), "sft", backend=backend, manifest=train, data_root=root,
+                     out_dir=world.root / "runs" / name, eval_manifest=getattr(world, f"{data}_eval"),
+                     eval_root=getattr(world, f"{data}_eval_root"))  # fmt: skip
+
+
+def training(world, name):
+    """The configuration of the first training launch of a run."""
+    return next(launch["config"] for launch in launches(world, name) if launch["config"].get("do_train"))
+
+
+def gate_of(result):
+    return next(entry for entry in read_record(result.record) if entry["kind"] == "gate")
+
+
+def test_a_dpo_stage_trains_on_preferences(world):
+    """§12.2: the engine is given each prompt with its chosen and its rejected reply."""
+    result = other(world, "dpo", "dpo", "pairs", params={"pref_loss": "ipo", "pref_beta": 0.2})
+    assert (result.status, result.steps) == ("promoted", 12)
+    first = training(world, "dpo")
+    assert (first["stage"], first["pref_loss"], first["pref_beta"]) == ("dpo", "ipo", 0.2)
+    segment = result.checkpoint.parent
+    info = json.loads((segment / "data" / "dataset_info.json").read_text(encoding="utf-8"))["train"]
+    assert info["ranking"] is True and info["columns"]["chosen"] == "chosen"
+    row = seen_by_engine(segment)[1][0]
+    assert row["messages"][-1]["role"] == "user"
+    assert row["chosen"] == {"role": "assistant", "content": row["chosen"]["content"]}
+    assert row["rejected"]["content"] == "the day is unknown"
+    assert result.train_tokens > 0
+
+
+def test_a_preference_stage_is_evaluated_against_the_model_it_started_from(world):
+    """B16: without a reference the engine compares a model with itself, and every model scores the same."""
+    result = other(world, "dpo-eval", "dpo", "pairs")
+    evaluations = [launch["config"] for launch in launches(world, "dpo-eval") if launch["config"].get("do_eval")]
+    assert [config["ref_model"] for config in evaluations] == [str(world.base)] * 2
+    gate = gate_of(result)
+    assert gate["candidate"]["eval_loss"] < gate["baseline"]["eval_loss"]
+    assert (gate["baseline"]["eval_accuracy"], gate["candidate"]["eval_accuracy"]) == (0.0, 1.0)
+
+
+def test_training_names_the_reference_only_when_the_engine_would_pick_a_checkpoint(world):
+    """B16: with an adapter the engine already uses the model without it; fully trained, it must be told."""
+    other(world, "dpo-lora-ref", "dpo", "pairs")
+    assert "ref_model" not in training(world, "dpo-lora-ref")
+    other(world, "dpo-full-ref", "dpo", "pairs", method="full")
+    assert training(world, "dpo-full-ref")["ref_model"] == str(world.base)
+
+
+def test_a_kto_stage_trains_on_feedback(world):
+    """§12.2"""
+    result = other(world, "kto", "kto", "feedback")
+    assert result.status == "promoted"
+    first = training(world, "kto")
+    assert first["stage"] == "kto" and "pref_loss" not in first and first["pref_beta"] == 0.1
+    row = seen_by_engine(result.checkpoint.parent)[1][0]
+    assert row["messages"][-1]["role"] == "assistant" and isinstance(row["label"], bool)
+
+
+@pytest.mark.parametrize("method", ["lora", "full"])
+def test_a_reward_model_keeps_its_value_head_when_exported(world, method):
+    """B17: the export is a whole model with the value head beside it."""
+    result = other(world, f"reward-{method}", "reward_model", "pairs", method=method)
+    assert result.status == "promoted"
+    assert training(world, f"reward-{method}")["stage"] == "rm"
+    assert (result.exported / "value_head.safetensors").is_file() and (result.exported / "config.json").is_file()
+    assert "reward model" in (result.exported / "README.md").read_text(encoding="utf-8")
+    assert gate_of(result)["candidate"]["eval_accuracy"] > gate_of(result)["baseline"]["eval_accuracy"]
+
+
+def test_no_stage_can_follow_a_reward_model(world):
+    """B17: a reward model scores replies; it is not a model to go on training."""
+    doc = changed(world, kind="reward_model")
+    doc["data"]["manifest"] = world.pairs.id
+    doc["stages"].append({**copy.deepcopy(doc["stages"][0]), "name": "after", "kind": "dpo"})
+    with pytest.raises(PreflightError, match="reward model") as caught:
+        run_recipe(parse_recipe(doc), backend=backend_for(world, "after-reward"), manifest=world.pairs,
+                   data_root=world.pairs_root, out_dir=world.root / "runs" / "after-reward",
+                   eval_manifest=world.pairs_eval, eval_root=world.pairs_eval_root)  # fmt: skip
+    assert caught.value.codes == ("unsupported_stage",)
+
+
+@pytest.mark.parametrize("kind, data", [("sft", "pairs"), ("dpo", "chats"), ("kto", "pairs"), ("dpo", "feedback"),
+                                        ("reward_model", "feedback"), ("pretrain", "pairs")])  # fmt: skip
+def test_a_record_of_another_kind_is_refused_not_trained_on(world, kind, data):
+    """B13: a preference is not a conversation, and a conversation is not a preference."""
+    with pytest.raises(PreflightError) as caught:
+        other(world, f"wrong-{kind}-{data}", kind, data, method="full" if kind == "pretrain" else "lora")
+    assert caught.value.codes == ("unsupported_record",)
+
+
+@pytest.mark.parametrize("params, kind", [({"pref_loss": "nonsense"}, "dpo"), ({"pref_beta": 0}, "kto"),
+                                          ({"pref_loss": "ipo"}, "kto"), ({"pref_beta": 0.2}, "sft"),
+                                          ({"extra": {"ref_model": "elsewhere"}}, "dpo")])  # fmt: skip
+def test_preference_settings_are_checked(world, params, kind):
+    """B15, B16"""
+    data = {"dpo": "pairs", "kto": "feedback", "sft": "chats"}[kind]
+    with pytest.raises(PreflightError) as caught:
+        other(world, "bad-preference", kind, data, params=params)
+    assert caught.value.codes == ("invalid_param",)
+
+
+def test_a_prompt_ends_with_the_user():
+    """B13"""
+    user, reply = {"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}
+    system = {"role": "system", "content": "s"}
+    assert prompt({"messages": [user]}) == [user]
+    assert prompt({"messages": [system, user, reply, user]}) == [system, user, reply, user]
+    for bad in ([user, reply], [reply, user], [user, user], [system], [], [system, reply, user]):
+        assert prompt({"messages": bad}) is None, bad
 
 
 # ------------------------------------------------------------------ stages in sequence

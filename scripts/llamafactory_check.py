@@ -7,7 +7,8 @@ of another environment, to check that one instead. The check:
 
 1. builds a small model with random weights and a tokenizer, using the engine's own Python;
 2. trains it through the backend with LoRA, with full training, with LoRA in bf16 and with
-   QLoRA, each judged by the core, evaluated and exported;
+   QLoRA, each judged by the core, evaluated and exported; and likewise a DPO stage, a KTO
+   stage and a reward model, on preferences and feedback;
 3. resumes a run from the engine's checkpoint and compares it with the unbroken run;
 4. restarts from a checkpoint as a rollback would, at half the learning rate;
 5. stops a run part-way and checks that the engine really stopped.
@@ -26,6 +27,7 @@ import argparse
 import importlib.util
 import json
 import math
+import os
 import platform
 import shutil
 import subprocess
@@ -39,6 +41,13 @@ PLACES = ["mat", "rug", "bed", "gate", "barn", "roof", "pond", "hill"]
 CHATS = [[{"role": "user", "content": f"where does the {animal} sleep on day {day} ?"},
           {"role": "assistant", "content": f"the {animal} sleeps on the {place} on day {day}"}]
          for animal, place in zip(ANIMALS, PLACES) for day in range(16)]  # fmt: skip
+# A preference: the question, the real answer and a scrambled one. Feedback: the question
+# with one of the two, marked as wanted or not.
+PAIRS = [{"messages": chat[:1], "chosen": chat[1]["content"],
+          "rejected": " ".join(reversed(chat[1]["content"].split()))} for chat in CHATS]  # fmt: skip
+FEEDBACK = [{"messages": [pair["messages"][0], {"role": "assistant", "content": pair["chosen" if index % 2 else "rejected"]}],
+             "label": bool(index % 2)} for index, pair in enumerate(PAIRS)]  # fmt: skip
+RECORDS = {"sft": [{"messages": chat} for chat in CHATS], "dpo": PAIRS, "reward_model": PAIRS, "kto": FEEDBACK}
 TEMPLATE = ("{% for m in messages %}{{ m['role'] + ' : ' + m['content'] + ' </s> ' }}{% endfor %}"
             "{% if add_generation_prompt %}{{ 'assistant : ' }}{% endif %}")  # fmt: skip
 GATE = [{"metric": "eval_loss", "higher_is_better": False, "max_regression": 0.0}]
@@ -70,6 +79,15 @@ def build_model(directory: Path, d_model: int, layers: int) -> None:
     )  # fmt: skip
     transformers.LlamaForCausalLM(config).save_pretrained(str(directory))
     (directory / "README.md").write_text("---\nlicense: apache-2.0\n---\n", encoding="utf-8")
+
+
+def outer_product() -> None:
+    """One batched outer product on the GPU: an operation PyTorch may hand to a kernel it
+    compiles on first use, which needs a C compiler."""
+    import torch
+
+    left, right = torch.ones(2, 3, 1, device="cuda"), torch.ones(2, 1, 4, device="cuda")
+    print(json.dumps({"sum": float(torch.bmm(left, right).sum())}))
 
 
 def describe_device() -> dict:
@@ -115,53 +133,82 @@ class Check:
                                            command=[args.command] if args.command else None)  # fmt: skip
         self.info = self.backend.describe_checkpoint("local/model", "")
 
-        def ingest(name, chats):
+        def ingest(name, rows):
             raw = work / f"{name}.jsonl"
-            raw.write_text("".join(json.dumps({"messages": chat}) + "\n" for chat in chats), encoding="utf-8")
+            raw.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             return convert([Source(raw, license="Apache-2.0")], work / name).manifest, work / name
 
-        held_out = CHATS[::8]  # one day in eight of every animal
-        self.train, self.train_root = ingest("train", [chat for chat in CHATS if chat not in held_out])
-        self.held, self.held_root = ingest("held-out", held_out)
+        # For each stage kind: its training data and its held-out data (one day in eight).
+        self.data = {}
+        for kind, rows in RECORDS.items():
+            if kind == "reward_model":
+                self.data[kind] = self.data["dpo"]
+                continue
+            held_out = rows[::8]
+            self.data[kind] = (*ingest(f"{kind}-train", [row for row in rows if row not in held_out]),
+                               *ingest(f"{kind}-held-out", held_out))  # fmt: skip
 
-    def _engine_python(self, *arguments: str) -> str:
+    def _engine_python(self, *arguments: str, environment: dict | None = None) -> str:
         done = subprocess.run([self.args.engine_python, str(Path(__file__).resolve()), *arguments],
-                              capture_output=True, text=True, check=False)  # fmt: skip
+                              capture_output=True, text=True, check=False,
+                              env={**os.environ, **(environment or {})})  # fmt: skip
         if done.returncode:
             raise RuntimeError(f"the engine's Python ({self.args.engine_python}) failed:\n{done.stderr.strip()[-1500:]}")
         return done.stdout
 
     def device(self) -> dict:
-        return json.loads(self._engine_python("--describe-device").strip().splitlines()[-1])
+        found = json.loads(self._engine_python("--describe-device").strip().splitlines()[-1])
+        found["c_compiler"] = next((name for name in ("cc", "gcc", "clang") if shutil.which(name)), None)
+        if found.get("cuda_available"):
+            found["kernels_compiled_at_run_time"] = self.run_time_kernels()
+        return found
 
-    def recipe(self, method: str, **params):
+    def run_time_kernels(self) -> dict:
+        """Whether this PyTorch needs a C compiler to run a model on the GPU, and whether
+        the switch the backend sets (TORCH_DISABLE_NATIVE_JIT) removes the need. Each try
+        is a fresh process that is given no compiler and an empty kernel cache."""
+        report = {}
+        for name, switch in (("left_on", {}), ("switched_off_as_the_backend_does", {"TORCH_DISABLE_NATIVE_JIT": "1"})):
+            none = {"CC": str(self.work / "no-compiler"), "TRITON_CACHE_DIR": str(self.work / f"kernels-{name}")}
+            try:
+                self._engine_python("--outer-product", environment={**none, **switch})
+                report[name] = "works without a C compiler"
+            except RuntimeError as error:
+                report[name] = f"needs a C compiler: {str(error).strip().splitlines()[-1][:200]}"
+        return report
+
+    def recipe(self, method: str, kind: str = "sft", **params):
         from llmframework.recipe import parse_recipe
 
         template = {"template": self.args.template} if self.args.template else {}
+        train = self.data[kind][0]
         return parse_recipe({
             "spec": 1,
             "name": "llamafactory-check",
             "init": {"mode": "base", "checkpoint": "local/model", "revision": self.info.revision,
                      "tokenizer_sha256": self.info.tokenizer_sha256, "seed": 3},
-            "data": {"manifest": self.train.id, "licenses": ["Apache-2.0"]},
+            "data": {"manifest": train.id, "licenses": ["Apache-2.0"]},
             "budget": {"max_gpu_hours": 1},
             "abort": {"loss_spike_factor": 3.0, "on_nan": "abort"},
-            "stages": [{"name": "sft", "kind": "sft", "method": method, "max_seq_len": 64, "exit_gate": GATE,
+            "stages": [{"name": "sft", "kind": kind, "method": method, "max_seq_len": 64, "exit_gate": GATE,
                         "params": {"batch_size": BATCH, "max_steps": STEPS, "checkpoint_every": EVERY,
                                    "learning_rate": 1.0e-3 if method == "full" else 1.0e-2, "precision": "fp32",
                                    **template, **params}}],
         })  # fmt: skip
 
-    def stage(self, name: str, method: str, **params) -> dict:
+    def stage(self, name: str, method: str, kind: str = "sft", **params) -> dict:
         """One stage through the whole run loop: train, evaluate, gate, export."""
         from llmframework.record import read_record
         from llmframework.run import run_stage
 
         began = time.monotonic()
-        result = run_stage(self.recipe(method, **params), "sft", backend=self.backend, manifest=self.train,
-                           data_root=self.train_root, out_dir=self.work / "runs" / name, eval_manifest=self.held,
-                           eval_root=self.held_root)  # fmt: skip
+        train, train_root, held, held_root = self.data[kind]
+        result = run_stage(self.recipe(method, kind, **params), "sft", backend=self.backend, manifest=train,
+                           data_root=train_root, out_dir=self.work / "runs" / name, eval_manifest=held,
+                           eval_root=held_root)  # fmt: skip
         gate = next((entry for entry in read_record(result.record) if entry["kind"] == "gate"), {})
+        accuracy = {"eval_accuracy": {"start": (gate.get("baseline") or {}).get("eval_accuracy"),
+                                      "result": (gate.get("candidate") or {}).get("eval_accuracy")}}  # fmt: skip
         return {
             "status": result.status,
             "steps": result.steps,
@@ -172,6 +219,7 @@ class Check:
             "last_loss": result.losses[-1][1] if result.losses else None,
             "eval_loss": {"start": (gate.get("baseline") or {}).get("eval_loss"),
                           "result": (gate.get("candidate") or {}).get("eval_loss")},
+            **(accuracy if accuracy["eval_accuracy"]["result"] is not None else {}),
             "exported": sorted(path.name for path in result.exported.iterdir()) if result.exported else None,
         }  # fmt: skip
 
@@ -181,8 +229,9 @@ class Check:
         from llmframework.ingest import RecordStore
 
         recipe = self.recipe("lora")
-        loader = DeterministicLoader(self.train, seed=3, batch_size=BATCH, policy=recipe.license_policy)
-        data = Batches(loader, RecordStore(self.train, self.train_root))
+        train, train_root = self.data["sft"][:2]
+        loader = DeterministicLoader(train, seed=3, batch_size=BATCH, policy=recipe.license_policy)
+        data = Batches(loader, RecordStore(train, train_root))
         return self.backend.train(recipe, recipe.stage("sft"), data, state, out_dir=out, total_steps=total,
                                   checkpoint_every=every)  # fmt: skip
 
@@ -244,9 +293,14 @@ def main() -> int:
     parser.add_argument("--d-model", type=int, default=128)
     parser.add_argument("--layers", type=int, default=4)
     parser.add_argument("--out", default="llamafactory-check-report.json")
+    parser.add_argument("--only", help="run only these cases, e.g. dpo,kto (resume_and_rollback needs lora)")
     parser.add_argument("--build-model", help=argparse.SUPPRESS)
     parser.add_argument("--describe-device", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--outer-product", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.outer_product:
+        outer_product()
+        return 0
     if args.build_model:
         build_model(Path(args.build_model), args.d_model, args.layers)
         return 0
@@ -283,7 +337,7 @@ def main() -> int:
               "system": f"{platform.system()} {platform.machine()}"}  # fmt: skip
 
     def tidy(text: str) -> str:
-        return text.replace(str(work), "<work>").replace(str(Path.home()), "~")[-2000:]
+        return text.replace(str(work), "<work>").replace(str(Path.home()), "~")[-4000:]
 
     try:
         try:
@@ -303,7 +357,18 @@ def main() -> int:
             ("full", lambda: check.stage("full", "full")),
             ("lora_bf16", lambda: check.stage("lora-bf16", "lora", precision="bf16")),
             ("qlora", lambda: check.stage("qlora", "qlora")),
+            ("dpo", lambda: check.stage("dpo", "lora", "dpo")),
+            ("dpo_full", lambda: check.stage("dpo-full", "full", "dpo", learning_rate=1.0e-4)),
+            ("kto", lambda: check.stage("kto", "lora", "kto")),
+            ("reward_model", lambda: check.stage("reward-model", "lora", "reward_model")),
+            ("reward_model_full", lambda: check.stage("reward-model-full", "full", "reward_model")),
         ]
+        wanted = set(args.only.split(",")) if args.only else None
+        unknown = sorted((wanted or set()) - {name for name, _ in cases})
+        if unknown:
+            print(f"Unknown case: {', '.join(unknown)}. The cases are {', '.join(name for name, _ in cases)}.")
+            return 2
+        cases = [(name, run) for name, run in cases if wanted is None or name in wanted]
         for name, run in cases:
             print(f"{name} ...", flush=True)
             try:

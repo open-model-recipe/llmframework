@@ -8,6 +8,11 @@ checkpoints, resume, evaluation, export, being stopped, and failing.
 A model's "weights" are one number, the amount of training it has had: ``weights.json``
 in a model directory, ``adapter_weights.json`` in an adapter. Loss falls with it.
 
+Like LLaMA-Factory, a ``dpo`` or ``kto`` stage is measured against a reference model:
+``ref_model`` when given, else the model without its adapter when training with one, else
+the model itself, which in an evaluation makes every model score the same. A ``rm`` stage
+writes a value head beside what it saves.
+
 Environment (all optional):
     STANDIN_TRACE   a directory: every launch's action, configuration and environment
                     is appended to ``launches.jsonl`` there
@@ -52,12 +57,38 @@ def save(config, directory, amount):
     else:
         write(directory / "adapter_weights.json", {"steps": amount - read(base / "weights.json")["steps"]})
         write(directory / "adapter_config.json", {"r": config["lora_rank"], "target_modules": config["lora_target"]})
+    if config["stage"] == "rm":
+        write(directory / "value_head.safetensors", {"steps": amount})
 
 
 def rows(config, name):
+    """The records of a dataset. One that does not fit the stage is an error here; the
+    real engine drops it and carries on, which is why the backend must not send one."""
     info = read(Path(config["dataset_dir"]) / "dataset_info.json")[name]
     lines = (Path(config["dataset_dir"]) / info["file_name"]).read_text(encoding="utf-8").splitlines()
-    return [json.loads(line) for line in lines]
+    found, stage, columns = [json.loads(line) for line in lines], config["stage"], info.get("columns", {})
+    for row in found:
+        if stage == "pt":
+            good = isinstance(row.get(columns.get("prompt")), str)
+        elif stage in ("rm", "dpo"):
+            good = (info.get("ranking") is True and len(row["messages"]) % 2 == 1
+                    and all(row[columns[key]]["role"] == "assistant" for key in ("chosen", "rejected")))
+        elif stage == "kto":
+            good = len(row["messages"]) % 2 == 0 and isinstance(row[columns["kto_tag"]], bool)
+        else:
+            good = not info.get("ranking") and "kto_tag" not in columns and len(row["messages"]) % 2 == 0
+        if not good:
+            raise SystemExit(f"stand-in: a record of {name} does not fit a {stage} stage: {row}")
+    return found
+
+
+def reference(config):
+    """How much training the model a dpo or kto stage is measured against has had."""
+    if config.get("ref_model"):
+        return read(Path(config["ref_model"]) / "weights.json")["steps"]
+    if config.get("do_train") and config["finetuning_type"] != "full":
+        return read(Path(config["model_name_or_path"]) / "weights.json")["steps"]
+    return trained(config)
 
 
 def loss_after(amount):
@@ -104,8 +135,16 @@ def train(config):
 
 
 def evaluate(config):
-    count = len(rows(config, config["eval_dataset"]))
-    write(Path(config["output_dir"]) / "eval_results.json", {"eval_loss": loss_after(trained(config)), "eval_samples": count})
+    count, amount = len(rows(config, config["eval_dataset"])), trained(config)
+    results = {"eval_loss": loss_after(amount), "eval_samples": count}
+    if config["stage"] in ("dpo", "kto"):
+        ahead = amount - reference(config)
+        results["eval_loss"] = round(0.6931 / (1.0 + 0.1 * ahead), 4)
+        if config.get("ref_model") and config["stage"] == "dpo":
+            results["eval_rewards/accuracies"] = 1.0 if ahead > 0 else 0.0
+    elif config["stage"] == "rm":
+        results["eval_accuracy"] = min(1.0, 0.5 + 0.05 * amount)
+    write(Path(config["output_dir"]) / "eval_results.json", results)
     return 0
 
 

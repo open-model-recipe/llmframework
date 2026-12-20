@@ -45,7 +45,7 @@ docs/
 src/llmframework/
   errors.py          exception hierarchy with stable problem codes
   manifest.py        Shard, Manifest, build / save / load / verify, licence selection
-  ingest.py          Source, convert(): raw files → shards + manifest
+  ingest.py          Source, convert(): raw files → shards + manifest; the four kinds of record
   recipe.py          parse_recipe() static validation; preflight() against the world
   estimate.py        Workload, Hardware, estimate(), recommend()
   census.py          TokenCensus: tokens per shard for one tokenizer, kept beside the manifest
@@ -57,7 +57,7 @@ src/llmframework/
   record.py          RunRecord: the append-only, hash-chained run record
   dataloader.py      DeterministicLoader: batch(step) is a pure function; resume
   guardrails.py      StabilityMonitor: spike, NaN, router collapse → rollback / abort
-  stages.py          locks (constitution, teacher, judge), curriculum ordering
+  stages.py          stage kinds, locks (constitution, teacher, judge), curriculum ordering
   envs.py            agentic-RL environment contract, reward acceptance
   gates.py           promotion gates
   backends/
@@ -82,6 +82,7 @@ tests/
   test_estimate.py            E1–E9
   test_ingest.py              I1–I8
   test_ingest_formats.py      I9–I12
+  test_ingest_layouts.py      I13–I14: preferences, feedback, Alpaca, ShareGPT, OpenAI
   test_calibrate.py           E10–E17 and E20, with synthetic measurements
   test_devices.py             B10, with a stand-in for PyTorch
   test_census.py              T1–T4
@@ -89,7 +90,7 @@ tests/
   test_benchmark.py           the benchmark itself (skipped without PyTorch)
   test_run.py                 A1–A3, B1–B8, with a scripted backend
   test_reference_backend.py   real training on a CPU (skipped without transformers and PEFT)
-  test_llamafactory_backend.py  B12–B15, against a stand-in for the LLaMA-Factory command line
+  test_llamafactory_backend.py  B12–B17, against a stand-in for the LLaMA-Factory command line
   standin_llamafactory.py     that stand-in: same files in and out, no machine learning
   test_pipeline.py            the slice end to end
 ```

@@ -8,13 +8,16 @@ A model-agnostic, provenance-first tool for producing language models: adapt an 
 checkpoint (`base`, the default, e.g. Olmo 3) or initialise a new one (`scratch`), with
 pinned data, cost estimates up front, deterministic training order and promotion gates.
 
-**Status: the pipeline runs end to end with a reference backend; production backends do
-not exist yet.** Tested on a CPU: converting raw files into pinned shards, validating a
-recipe, estimating VRAM and GPU-hours, deterministic data order with exact resume,
-stability guardrails with rollback, a tamper-evident run record, and promotion gates. The
-reference backend (`transformers` + PEFT) trains a model from scratch or with LoRA on a
-checkpoint. It is built for small runs on one device, not for speed, and has only been run
-on a CPU with tiny models. QLoRA, MoE, data per stage and a command line are still to do.
+**Status: the pipeline runs end to end on two training backends.** It is meant for models
+of any size, adapted from a checkpoint or trained from scratch. Tested on a CPU and on a
+CUDA GPU: converting raw files into pinned shards, validating a recipe, estimating VRAM
+and GPU-hours (checked against measurements on the GPU), deterministic data order with
+exact resume, stability guardrails with rollback, a tamper-evident run record, and
+promotion gates. The reference backend (`transformers` + PEFT) trains a model from scratch
+or with LoRA on a checkpoint, and has run on a CUDA GPU. The LLaMA-Factory backend trains
+with full training, LoRA or QLoRA; it has run against the real engine on a CPU and not yet
+on a GPU. Every run so far has used a small model on one device. MoE, data per stage,
+multi-GPU training and a command line are still to do.
 
 | Read | For |
 |---|---|
@@ -32,8 +35,8 @@ on a CPU with tiny models. QLoRA, MoE, data per stage and a command line are sti
 | XML | `.xml` | one record per file, or per element named in a mapping | |
 | Word | `.docx` | one record: body paragraphs and table cells | |
 | PDF | `.pdf` | one record; scanned PDFs are rejected as `needs_ocr` | `pypdf` |
-| JSON, JSON Lines | `.json` `.jsonl` `.ndjson` | one record per object | a `text` field or a mapping |
-| CSV, TSV | `.csv` `.tsv` | one record per row | a `text` column or a mapping |
+| JSON, JSON Lines | `.json` `.jsonl` `.ndjson` | one record per object | a `text` or `messages` field, a mapping, or a named layout |
+| CSV, TSV | `.csv` `.tsv` | one record per row | a `text` column, a mapping, or the Alpaca layout |
 | Excel | `.xlsx` `.xlsm` `.xls` | one record per row, sheet by sheet | `openpyxl` / `xlrd`, and a `text` column or a mapping |
 
 Licences are SPDX identifiers (`Apache-2.0`, `CC-BY-4.0`, ...) or `LicenseRef-<name>`; a
@@ -43,6 +46,22 @@ Legacy binary Word files (`.doc`) are not read: they are rejected as `needs_conv
 save them as `.docx` first. Anything a file cannot give is reported with a reason; nothing
 is dropped silently.
 
+A record holds one of four kinds of content, and each kind of training stage takes one:
+
+| Kind | Fields | Trains |
+|---|---|---|
+| text | `text` | `pretrain` |
+| conversation | `messages` of `{role, content}` | `sft` |
+| preference | `messages` ending with the user's turn, plus `chosen` and `rejected` replies | `dpo`, `reward_model` |
+| feedback | `messages` ending with the assistant's turn, plus `label` (true: wanted) | `kto` |
+
+JSON and JSON Lines written for other tools are read by naming the layout:
+`format="alpaca"` (`instruction`, `input`, `output`, `system`, `history`), `"sharegpt"`
+(`conversations` of `{from, value}`) or `"openai"` (`messages`). Each may carry `chosen`
+and `rejected`, or `label`, and a mapping renames a layout's fields. A layout is never
+guessed, and a record that states half a preference is rejected, not read as a
+conversation.
+
 ```python
 from pathlib import Path
 from llmframework.ingest import Source, convert
@@ -51,6 +70,7 @@ report = convert(
     [
         Source(Path("raw/handbook.pdf"), license="CC-BY-4.0"),
         Source(Path("raw/tickets.csv"), license="Apache-2.0", mapping={"text": "description"}),
+        Source(Path("raw/chats.json"), license="MIT", format="sharegpt"),
         Source(Path("raw/wiki"), license="CC-BY-SA-4.0"),  # a folder: every file under it
     ],
     Path("data"),
@@ -112,7 +132,7 @@ interrupted.
 
 ### Training with LLaMA-Factory
 
-The reference backend is for small models. For real ones, the same recipe can run on
+The reference backend is simple and runs on one device. The same recipe can also run on
 [LLaMA-Factory](https://github.com/hiyouga/LlamaFactory), which adds QLoRA and the rest of
 its training methods. LLaMA-Factory is installed with this project, along with what it
 needs (PyTorch, `transformers`, PEFT) and `bitsandbytes` for QLoRA, so there is nothing
@@ -130,8 +150,13 @@ result = run_recipe(recipe, backend=backend, ...)                    # everythin
 The backend starts LLaMA-Factory as a separate program and never imports it. To use a
 LLaMA-Factory installed somewhere else, pass `command=["/path/to/llamafactory-cli"]`.
 
-A stage's `method` may be `full`, `lora` or `qlora`, and `params.extra` passes any other
-LLaMA-Factory setting through, for example `{"use_dora": true}`. The core stays in charge:
+A stage's `kind` may be `pretrain`, `sft`, `dpo`, `kto` or `reward_model`, its `method`
+`full`, `lora` or `qlora`, and `params.extra` passes any other LLaMA-Factory setting
+through, for example `{"use_dora": true}`. A `dpo` stage (`params.pref_loss` picks the
+variant: `sigmoid`, `ipo`, `orpo`, `simpo`, ...) and a `kto` stage are measured against the
+model they started from; a `reward_model` stage ends its recipe, and its export is a model
+with a value head. PPO is not available: LLaMA-Factory 0.9.5 cannot run it with the
+libraries it installs. The core stays in charge:
 the engine is handed the data in the recipe's order and told not to shuffle, every step's
 loss is judged as it is logged, a loss spike stops the engine and restarts it from the last
 good checkpoint, and promotion is still decided by the stage's exit gate. The engine runs
@@ -146,14 +171,21 @@ python scripts/llamafactory_check.py
 
 It builds a small model, trains it through the backend with LoRA, full training, LoRA in
 bf16 and QLoRA, resumes a run from the engine's checkpoint, restarts one as a rollback
-would, and stops one part-way. A case that fails is reported and the check goes on; it
-downloads nothing and prints a JSON report. In a container, for a GPU:
+would, stops one part-way, and trains DPO, KTO and reward-model stages. A case that fails
+is reported and the check goes on (`--only dpo,kto` runs some of them); it downloads
+nothing and prints a JSON report. In a container, for a GPU:
 
 ```
 docker run --rm --gpus all -v llm-pip-cache:/root/.cache/pip -v <path to this repository>:/src:ro python:3.12-slim bash -c "cp -r /src /work && cd /work && pip install -q -e '.[dev]' && python scripts/llamafactory_check.py"
 ```
 
 For an older card, add the PyTorch line given under "Checking a GPU" below.
+
+If training fails with "Failed to find C compiler": on a GPU, PyTorch compiles some
+kernels on first use. The backend switches that off, and the report says under
+`kernels_compiled_at_run_time` whether that was enough on your PyTorch; if it was not,
+install a compiler (in the container: `apt-get update && apt-get install -y gcc`, before
+the first `pip install`).
 
 ### Checking a GPU
 
