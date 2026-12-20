@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" width="128" height="128" alt="llmframework logo: a graphics card with two fans">
+</p>
+
 # llmframework
 
 A model-agnostic, provenance-first tool for producing language models: adapt an existing
