@@ -17,7 +17,13 @@ tokenizers = pytest.importorskip("tokenizers")
 
 from llmframework.backends import llamafactory  # noqa: E402
 from llmframework.backends.base import Batches, tree_sha256  # noqa: E402
-from llmframework.backends.llamafactory import META_NAME, LlamaFactoryBackend, conversation  # noqa: E402
+from llmframework.backends.llamafactory import (  # noqa: E402
+    META_NAME,
+    LlamaFactoryBackend,
+    conversation,
+    default_command,
+    error_text,
+)
 from llmframework.dataloader import DeterministicLoader  # noqa: E402
 from llmframework.errors import BackendError, PreflightError, ResumeError  # noqa: E402
 from llmframework.ingest import RecordStore, Source, convert  # noqa: E402
@@ -320,6 +326,25 @@ def test_an_engine_that_cannot_be_started_says_how_to_install_it(world):
     with pytest.raises(PreflightError, match="pip install llamafactory") as caught:
         sft(world, "missing", backend=backend)
     assert caught.value.codes == ("backend_unavailable",)
+
+
+def test_the_engine_installed_with_the_project_is_started_with_the_running_python(monkeypatch):
+    """§12.2: no PATH is needed to find it; without it, the command is looked up by name."""
+    import importlib.util
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    assert default_command() == [sys.executable, "-m", "llamafactory.cli"]
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    assert default_command() == ["llamafactory-cli"]
+
+
+def test_a_failure_quotes_the_engines_exception_not_whatever_it_printed_last():
+    """§12.2: buffered output is written after the traceback that ended the run."""
+    output = ("loading\nTraceback (most recent call last):\n  File \"a.py\", line 1, in <module>\n    run()\n"
+              "ImportError: bitsandbytes>=0.39.0 is required\nlabel_ids:\n[1, 2, 3]\nlabels:\nthe owl sleeps\n")  # fmt: skip
+    quoted = error_text(output)
+    assert quoted.startswith("Traceback") and quoted.endswith("ImportError: bitsandbytes>=0.39.0 is required")
+    assert error_text("no traceback here\nexit") == "no traceback here\nexit"
 
 
 # ------------------------------------------------------------------ stages in sequence

@@ -6,3 +6,5 @@ __pycache__/
 build/
 dist/
 .claude/
+llamafactory-check-report.json
+gpu-check-report.json

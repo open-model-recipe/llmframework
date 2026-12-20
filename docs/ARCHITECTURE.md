@@ -2,10 +2,12 @@
 
 ## Principle
 
-A dependency-free **core** owns every rule in the spec (hashing, validation, estimation,
-data order, gates). **Adapters** at the edges do the heavy work (extract a PDF, train a
-model) and can be swapped without touching the rules. The core never imports a training
-library, so every contract test runs in seconds on a laptop.
+A **core** that imports nothing outside the standard library owns every rule in the spec
+(hashing, validation, estimation, data order, gates). **Adapters** at the edges do the
+heavy work (extract a PDF, train a model) and can be swapped without touching the rules.
+The core never imports a training library, so every contract test runs in seconds on a
+laptop. The project as installed does have dependencies: LLaMA-Factory, the training
+engine of one adapter, and through it PyTorch, `transformers` and PEFT.
 
 ```
                  ┌──────────────────────── core (pure Python) ─────────────────────────┐
@@ -61,10 +63,11 @@ src/llmframework/
   backends/
     base.py          Backend protocol, capabilities, events (pure)
     reference.py     transformers + PEFT on one device; the only module that needs them
-    llamafactory.py  LLaMA-Factory, started as a separate program through its command line
+    llamafactory.py  LLaMA-Factory (a dependency), started as a separate program through its command line
     (axolotl.py, open_instruct.py, olmo_core.py, torchtitan.py: not started)
 scripts/
   gpu_check.py       checks the benchmark's extrapolation and the reference backend on a GPU
+  llamafactory_check.py  checks the LLaMA-Factory backend against the real engine, on a CPU or a GPU
 tests/
   conftest.py                 shared fixtures (documents, fake manifests, a tiny PDF)
   test_manifest.py            M1–M6

@@ -1,9 +1,9 @@
 """LLaMA-Factory as a training engine (SPEC §12.2).
 
-LLaMA-Factory (https://github.com/hiyouga/LlamaFactory, Apache-2.0) is run as a separate
-program through its own command line, never imported. It can therefore live in its own
-Python environment, which matters because it pins different versions of ``transformers``
-and PEFT from the reference backend. This module needs only ``tokenizers``.
+LLaMA-Factory (https://github.com/hiyouga/LlamaFactory, Apache-2.0) is installed with this
+project and run as a separate program through its own command line, never imported: a
+training run that dies, or is stopped, cannot take the core with it. ``command`` can point
+at a LLaMA-Factory installed somewhere else. This module itself needs only ``tokenizers``.
 
 The engine trains; the core still decides (§12):
 
@@ -20,12 +20,14 @@ The engine trains; the core still decides (§12):
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -146,6 +148,30 @@ def _write_json(path: Path, document: Mapping[str, Any]) -> Path:
     return path
 
 
+def default_command() -> list[str]:
+    """How to start the LLaMA-Factory installed beside this project: with the Python that
+    is running now, so it works whether or not the environment's programs are on PATH."""
+    if importlib.util.find_spec("llamafactory") is not None:
+        return [sys.executable, "-m", "llamafactory.cli"]
+    return ["llamafactory-cli"]
+
+
+def error_text(output: str, limit: int = 1500) -> str:
+    """The part of the engine's output that says why it failed: its last traceback, up to
+    the line naming the exception. What a program printed normally is often written out
+    after the traceback, so the end of the output is not always the error."""
+    start = output.rfind("Traceback (most recent call last)")
+    if start < 0:
+        return output.strip()[-limit:]
+    lines = output[start:].splitlines()
+    block = lines[:1]
+    for line in lines[1:]:
+        block.append(line)
+        if line and not line[0].isspace():  # the exception itself ends the traceback
+            break
+    return "\n".join(block)[-limit:]
+
+
 def _stop(process: subprocess.Popen) -> None:
     """Stop the engine and everything it started."""
     if process.poll() is None:
@@ -171,7 +197,7 @@ class LlamaFactoryBackend:
         *,
         checkpoints: Mapping[str, Path] | None = None,
         tokenizer: Path | None = None,
-        command: Sequence[str] = ("llamafactory-cli",),
+        command: Sequence[str] | None = None,
         gpu: str | None = "0",
         environment: Mapping[str, str] | None = None,
     ):
@@ -182,8 +208,9 @@ class LlamaFactoryBackend:
         recipe, whose later stages this backend can run. The default for a ``base`` recipe
         is the checkpoint's own.
 
-        ``command``: how to start LLaMA-Factory, e.g. the full path of ``llamafactory-cli``
-        in the environment it is installed in.
+        ``command``: how to start LLaMA-Factory. The default is the one installed with
+        this project; give the full path of another environment's ``llamafactory-cli`` to
+        use that one.
 
         ``gpu``: the one device the engine may use (``CUDA_VISIBLE_DEVICES``). With several
         visible it would split each step's records between them in its own way. None
@@ -191,7 +218,7 @@ class LlamaFactoryBackend:
         """
         self._checkpoints = {ref: Path(path) for ref, path in (checkpoints or {}).items()}
         self._tokenizer = None if tokenizer is None else Path(tokenizer)
-        self._command = [str(part) for part in command]
+        self._command = default_command() if command is None else [str(part) for part in command]
         self._environment = {
             "HF_HUB_OFFLINE": "1",  # only local files: nothing is downloaded
             "HF_DATASETS_OFFLINE": "1",
@@ -217,9 +244,9 @@ class LlamaFactoryBackend:
                                       errors="replace", env={**os.environ, **self._environment}, check=False)  # fmt: skip
             except OSError as error:
                 raise PreflightError(
-                    f"LLaMA-Factory could not be started with {' '.join(self._command)!r} ({error}). Install it "
-                    f"(pip install llamafactory), in its own environment if need be, and give the path of its "
-                    f"llamafactory-cli: LlamaFactoryBackend(command=[...])",
+                    f"LLaMA-Factory could not be started with {' '.join(self._command)!r} ({error}). It is "
+                    f"installed with this project (pip install llamafactory puts it back); to use one installed "
+                    f"elsewhere, give the path of its llamafactory-cli: LlamaFactoryBackend(command=[...])",
                     codes=["backend_unavailable"],
                 ) from error
             if done.returncode:
@@ -429,7 +456,7 @@ class LlamaFactoryBackend:
     @staticmethod
     def _failed(process: subprocess.Popen, output: Path, doing: str) -> BackendError:
         try:
-            tail = output.read_text(encoding="utf-8", errors="replace").strip()[-1500:]
+            tail = error_text(output.read_text(encoding="utf-8", errors="replace"))
         except OSError:
             tail = ""
         return BackendError(f"LLaMA-Factory failed while {doing} (exit code {process.returncode}); its output "

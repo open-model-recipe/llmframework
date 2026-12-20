@@ -12,7 +12,8 @@ machine can check has an ID such as `M3`; the test that enforces it cites the sa
 
 1. **LLaMA-Factory backend** (§12.2, `B12`–`B15`): an existing training engine, run as a
    separate program, under the same core. It adds QLoRA and real-size models, and through
-   pass-through settings the engine's other methods.
+   pass-through settings the engine's other methods. LLaMA-Factory is a dependency of the
+   project, installed with it.
 2. **`BackendError`** (code `engine_failed`): an engine that fails, or does something the
    core cannot work with, is an error that carries the engine's own output.
 
@@ -617,10 +618,13 @@ pipeline on a tiny model in CI and to be the simplest correct example of the con
 ### 12.2 The LLaMA-Factory backend
 
 [LLaMA-Factory](https://github.com/hiyouga/LlamaFactory) (Apache-2.0) is a widely used
-fine-tuning engine. This backend starts it as a separate program through its own command
-line and never imports it, so it can be installed in its own environment: it pins
-different versions of `transformers` and PEFT from the reference backend. The backend
-itself needs only `tokenizers`.
+fine-tuning engine. It is a dependency of this project, so installing the project installs
+it together with what it needs, and `bitsandbytes`, which it uses for QLoRA. The backend
+starts it as a separate program through its own command line, by default with the Python
+that is running, and never imports it: a run that dies or is stopped cannot take the core
+with it, and a LLaMA-Factory installed elsewhere can be named instead. The library
+versions in use are therefore the ones LLaMA-Factory allows, and the reference backend is
+tested on those too.
 
 - Runs `pretrain` and `sft` stages on dense models with full training, LoRA or QLoRA, from
   a local checkpoint directory or from the export of the stage before. It does not build a
@@ -648,15 +652,17 @@ itself needs only `tokenizers`.
   each batch's loss per predicted token.
 - A LoRA or QLoRA export is merged by the engine into the full-precision base.
 
-**Tried against the real engine.** With LLaMA-Factory 0.9.5 on a CPU and a two-layer
-model: an `sft` stage with LoRA, an `sft` stage with full training and a `pretrain` stage
-with LoRA were each trained, evaluated, promoted and exported; a run resumed from the
-engine's checkpoint reproduced the losses of an unbroken run exactly; a rollback restarted
-from the right weights at half the learning rate; and a run stopped part-way left no
-engine process and only the checkpoints that had been reported. Not tried: QLoRA (it needs
-a GPU), any GPU, a real-size model, other versions of LLaMA-Factory. The automated tests
-use a stand-in for the engine's command line, so they do not catch a change in
-LLaMA-Factory itself.
+**Tried against the real engine.** With LLaMA-Factory 0.9.5 on a CPU and models of two
+and four layers: `sft` stages with LoRA, with QLoRA (`bitsandbytes` 0.51) and with full
+training, and a `pretrain` stage with LoRA, were each trained, evaluated, promoted and
+exported; a run resumed from the engine's checkpoint reproduced the losses of an unbroken
+run exactly; a rollback restarted from the right weights at half the learning rate; and a
+run stopped part-way left no engine process and only the checkpoints that had been
+reported. The engine was the one installed with the project, on Python 3.12, and it
+installs and starts on Python 3.14. `scripts/llamafactory_check.py` repeats all of this on
+any machine. Not tried: any GPU, `bf16` (the engine refuses it on a CPU), a real-size
+model, other versions of LLaMA-Factory. The automated tests use a stand-in for the
+engine's command line, so they do not catch a change in LLaMA-Factory itself.
 
 Limits: one device; no probe of peak memory (the engine does not report it); a training
 file holds every remaining step, so several epochs repeat the data on disk; reward

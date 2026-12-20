@@ -11,9 +11,16 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-# The core is pure Python with no required dependencies: every rule in docs/SPEC.md is
-# testable without a GPU. Training libraries belong to backend adapters, not here.
-dependencies = []
+# The core itself imports nothing outside the standard library, and every rule in
+# docs/SPEC.md is testable without a GPU. What is installed with it is the training engine:
+# LLaMA-Factory (Apache-2.0), which brings torch, transformers, PEFT and the rest of what
+# it needs, and bitsandbytes (MIT), which LLaMA-Factory uses for QLoRA but does not install.
+# 0.9.5 is the LLaMA-Factory release the backend was tried against.
+dependencies = [
+    "llamafactory>=0.9.5",
+    "bitsandbytes>=0.43; sys_platform != 'darwin' or platform_machine == 'arm64'",
+    "tokenizers>=0.22",
+]
 
 [project.urls]
 Repository = "https://github.com/open-model-recipe/llmframework"
@@ -23,14 +30,14 @@ Repository = "https://github.com/open-model-recipe/llmframework"
 # All permissively licensed (BSD-3-Clause, MIT, BSD). Without them those files are
 # rejected as `extractor_unavailable`; every other format works.
 formats = ["pypdf>=5", "openpyxl>=3.1", "xlrd>=2.0"]
-# The calibration benchmark (llmframework.benchmark) trains a small model for a few steps.
-bench = ["torch>=2.2"]
-# The reference training backend (llmframework.backends.reference). Developed and tested
-# against torch 2.16, transformers 5.27, peft 0.22 and tokenizers 0.23; older versions are untried.
-reference = ["torch>=2.2", "transformers>=5", "peft>=0.22", "tokenizers>=0.23"]
-# The LLaMA-Factory backend starts LLaMA-Factory as a separate program, which is installed
-# on its own (pip install llamafactory), in another environment if its pins conflict.
-llamafactory = ["tokenizers>=0.23"]
+# The calibration benchmark (llmframework.benchmark) and the reference training backend
+# (llmframework.backends.reference) use libraries LLaMA-Factory already installs, so these
+# groups add nothing; they are kept so that existing install commands go on working. The
+# versions are the ones LLaMA-Factory allows: the tests pass on torch 2.16 with
+# transformers 5.6, peft 0.18 and tokenizers 0.22, and with 5.27, 0.22 and 0.23.
+bench = ["torch>=2.4"]
+reference = ["torch>=2.4", "transformers>=5", "peft>=0.18", "tokenizers>=0.22"]
+llamafactory = []
 # Tests that need torch, transformers or peft are skipped when they are not installed.
 dev = ["pytest>=8", "pypdf>=5", "openpyxl>=3.1", "xlrd>=2.0"]
 
