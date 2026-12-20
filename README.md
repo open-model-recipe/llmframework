@@ -22,3 +22,7 @@ python -m pytest
 ```
 
 Expected today: every test fails with `NotImplementedError`.
+
+## Licence
+
+[Apache-2.0](LICENSE).

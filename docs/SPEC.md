@@ -349,9 +349,8 @@ only for pretraining. v0.1 listed it for both; this draft assumes pretraining on
 
 ## 13. Open decisions
 
-1. **Licence** of the project. Apache-2.0 is proposed: it matches every backend above
-   except TorchTitan (BSD, compatible). (The name is settled: `llmframework`, in the
-   `open-model-recipe` organisation.)
+1. ~~Name and licence.~~ Settled: `llmframework`, in the `open-model-recipe`
+   organisation, under Apache-2.0.
 2. **PDF extractor**: `pypdf` or `pdfminer.six` (permissive). PyMuPDF extracts better but
    is AGPL-3.0, which would constrain the whole project.
 3. **Shard format**: uncompressed JSONL (simple, deterministic) now; Parquet or zstd later?

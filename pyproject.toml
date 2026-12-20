@@ -1,14 +1,21 @@
 [build-system]
-requires = ["setuptools>=68"]
+# setuptools 77 is the first release that accepts an SPDX licence expression (PEP 639).
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "llmframework"
 version = "0.0.1"
 description = "A model-agnostic, provenance-first recipe tool for adapting, upcycling and training LLMs."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 # The core is pure Python on purpose: every rule in docs/SPEC.md is testable without a GPU.
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/open-model-recipe/llmframework"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
