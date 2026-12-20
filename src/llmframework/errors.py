@@ -55,3 +55,7 @@ class ScheduleError(RecipeError):
 
 class RewardIntegrityError(RecipeError):
     """A reward is unverified or the episode tampered with protected files."""
+
+
+class BackendError(RecipeError):
+    """A training engine failed, or did something the core cannot work with."""

@@ -28,6 +28,9 @@ bench = ["torch>=2.2"]
 # The reference training backend (llmframework.backends.reference). Developed and tested
 # against torch 2.16, transformers 5.27, peft 0.22 and tokenizers 0.23; older versions are untried.
 reference = ["torch>=2.2", "transformers>=5", "peft>=0.22", "tokenizers>=0.23"]
+# The LLaMA-Factory backend starts LLaMA-Factory as a separate program, which is installed
+# on its own (pip install llamafactory), in another environment if its pins conflict.
+llamafactory = ["tokenizers>=0.23"]
 # Tests that need torch, transformers or peft are skipped when they are not installed.
 dev = ["pytest>=8", "pypdf>=5", "openpyxl>=3.1", "xlrd>=2.0"]
 

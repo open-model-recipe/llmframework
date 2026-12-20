@@ -111,6 +111,37 @@ starts from it, and the recipe stops at the first stage that is not promoted. Ea
 interrupted. `pip install "llmframework[reference]"` adds the libraries the reference
 backend needs.
 
+### Training with LLaMA-Factory
+
+The reference backend is for small models. For real ones, the same recipe can run on
+[LLaMA-Factory](https://github.com/hiyouga/LlamaFactory), which adds QLoRA and the rest of
+its training methods. It is started as a separate program, so install it wherever suits
+it; it pins different library versions from the reference backend, so a separate
+environment is the simple choice:
+
+```
+python -m venv lf-env
+lf-env/bin/pip install llamafactory            # lf-env\Scripts\pip on Windows
+pip install "llmframework[llamafactory]"
+```
+
+```python
+from llmframework.backends.llamafactory import LlamaFactoryBackend
+
+backend = LlamaFactoryBackend(
+    checkpoints={"my-org/base-model": Path("checkpoints/base")},   # local directories only
+    command=["lf-env/bin/llamafactory-cli"],
+)
+result = run_recipe(recipe, backend=backend, ...)                    # everything else as above
+```
+
+A stage's `method` may be `full`, `lora` or `qlora`, and `params.extra` passes any other
+LLaMA-Factory setting through, for example `{"use_dora": true}`. The core stays in charge:
+the engine is handed the data in the recipe's order and told not to shuffle, every step's
+loss is judged as it is logged, a loss spike stops the engine and restarts it from the last
+good checkpoint, and promotion is still decided by the stage's exit gate. The engine runs
+offline on one GPU. Different stages of one recipe can use different backends.
+
 ### Checking a GPU
 
 The benchmark's memory measurement and the reference backend's GPU path can be checked on

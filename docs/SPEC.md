@@ -1,11 +1,20 @@
 # llmframework — specification
 
-**Version 0.7.** Everything described here is implemented and tested unless it says
-otherwise. Not implemented: backends other than the reference backend (§12), transforms,
+**Version 0.8.** Everything described here is implemented and tested unless it says
+otherwise. Not implemented: backends other than the reference and LLaMA-Factory backends
+(§12), transforms,
 data that differs from stage to stage, and a command-line entry point.
 
 Words in capitals (MUST, MUST NOT, SHOULD) are requirements. Every requirement that a
 machine can check has an ID such as `M3`; the test that enforces it cites the same ID.
+
+## What changed from v0.7
+
+1. **LLaMA-Factory backend** (§12.2, `B12`–`B15`): an existing training engine, run as a
+   separate program, under the same core. It adds QLoRA and real-size models, and through
+   pass-through settings the engine's other methods.
+2. **`BackendError`** (code `engine_failed`): an engine that fails, or does something the
+   core cannot work with, is an error that carries the engine's own output.
 
 ## What changed from v0.6
 
@@ -605,9 +614,58 @@ pipeline on a tiny model in CI and to be the simplest correct example of the con
 - The learning rate is a pure function of the step, so a resumed run needs no scheduler
   state. `eval_loss` is the mean negative log-likelihood per predicted token.
 
+### 12.2 The LLaMA-Factory backend
+
+[LLaMA-Factory](https://github.com/hiyouga/LlamaFactory) (Apache-2.0) is a widely used
+fine-tuning engine. This backend starts it as a separate program through its own command
+line and never imports it, so it can be installed in its own environment: it pins
+different versions of `transformers` and PEFT from the reference backend. The backend
+itself needs only `tokenizers`.
+
+- Runs `pretrain` and `sft` stages on dense models with full training, LoRA or QLoRA, from
+  a local checkpoint directory or from the export of the stage before. It does not build a
+  model from a blueprint: the first stage of a `scratch` recipe belongs to a backend that
+  does, and later stages can run here.
+- `B12` The engine runs ahead of the core, so what counts is what has been reported. The
+  backend follows the engine's per-step loss log and reports each step in order, and a
+  checkpoint only once training has moved past it. When the core stops a run, the engine
+  is stopped and every checkpoint it wrote unreported is deleted.
+- `B13` Data order is the core's (`D1`). Each launch is given one file holding the records
+  of every remaining step in order, and the engine is told not to shuffle or pack. A
+  record the stage kind cannot use is refused, never skipped, because a skipped record
+  would move every later one to a different step: `pretrain` takes text, `sft` takes
+  conversations of an optional system message followed by alternating user and assistant
+  turns (code `unsupported_record`).
+- `B14` A run resumed after a crash continues inside the engine's own checkpoint, with its
+  optimizer and schedule state. A rollback (`B4`) starts the engine again from the last
+  good checkpoint's weights at the lower learning rate, with a fresh optimizer, and the
+  schedule runs again over the steps that remain.
+- `B15` The engine is run offline, on one device, and only on local checkpoints. Stage
+  `params.extra` passes any other LLaMA-Factory setting through as written, but may not
+  change a setting the backend controls (data, order, steps, checkpoints, output).
+- Training tokens are counted from record content with the pinned tokenizer, without the
+  chat format's own tokens. `eval_loss` is the engine trainer's: the mean over batches of
+  each batch's loss per predicted token.
+- A LoRA or QLoRA export is merged by the engine into the full-precision base.
+
+**Tried against the real engine.** With LLaMA-Factory 0.9.5 on a CPU and a two-layer
+model: an `sft` stage with LoRA, an `sft` stage with full training and a `pretrain` stage
+with LoRA were each trained, evaluated, promoted and exported; a run resumed from the
+engine's checkpoint reproduced the losses of an unbroken run exactly; a rollback restarted
+from the right weights at half the learning rate; and a run stopped part-way left no
+engine process and only the checkpoints that had been reported. Not tried: QLoRA (it needs
+a GPU), any GPU, a real-size model, other versions of LLaMA-Factory. The automated tests
+use a stand-in for the engine's command line, so they do not catch a change in
+LLaMA-Factory itself.
+
+Limits: one device; no probe of peak memory (the engine does not report it); a training
+file holds every remaining step, so several epochs repeat the data on disk; reward
+modelling, PPO, DPO and KTO stages are not mapped yet.
+
 | Use | Candidate | Licence | State |
 |---|---|---|---|
 | CI and small runs | reference backend (`transformers` + PEFT) | Apache-2.0 | implemented |
+| base adaptation, QLoRA, real-size models | LLaMA-Factory | Apache-2.0 | implemented (§12.2) |
 | base adaptation, post-training | Axolotl | Apache-2.0 | not started |
 | Olmo post-training | open-instruct | Apache-2.0 | not started |
 | scratch, heavy pretraining, MoE | Olmo-core | Apache-2.0 | not started |

@@ -61,6 +61,7 @@ src/llmframework/
   backends/
     base.py          Backend protocol, capabilities, events (pure)
     reference.py     transformers + PEFT on one device; the only module that needs them
+    llamafactory.py  LLaMA-Factory, started as a separate program through its command line
     (axolotl.py, open_instruct.py, olmo_core.py, torchtitan.py: not started)
 scripts/
   gpu_check.py       checks the benchmark's extrapolation and the reference backend on a GPU
@@ -85,6 +86,8 @@ tests/
   test_benchmark.py           the benchmark itself (skipped without PyTorch)
   test_run.py                 A1–A3, B1–B8, with a scripted backend
   test_reference_backend.py   real training on a CPU (skipped without transformers and PEFT)
+  test_llamafactory_backend.py  B12–B15, against a stand-in for the LLaMA-Factory command line
+  standin_llamafactory.py     that stand-in: same files in and out, no machine learning
   test_pipeline.py            the slice end to end
 ```
 
