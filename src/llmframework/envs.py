@@ -8,8 +8,11 @@ sandbox itself; isolation technology needs its own security review.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol
+
+from llmframework.errors import RewardIntegrityError
 
 
 @dataclass(frozen=True)
@@ -35,8 +38,32 @@ def accept_reward(episode: Episode) -> float:
     Raises ``RewardIntegrityError`` with ``unverified_reward`` (R1) or
     ``protected_path_modified`` (R2). Returns ``0.0`` for an episode with no reward and no
     verification (R3).
+
+    Only a *positive* reward needs proof. A zero or negative reward is returned as it is:
+    there is nothing to gain by faking a failure. Whether the agent's context was compacted
+    plays no part in the decision.
     """
-    raise NotImplementedError
+    codes: list[str] = []
+    problems: list[str] = []
+
+    before, after = dict(episode.protected_before), dict(episode.protected_after)
+    if before != after:  # R2: edited, deleted or added
+        changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+        codes.append("protected_path_modified")
+        problems.append(f"protected files changed during the episode: {', '.join(changed)}")
+
+    if not math.isfinite(episode.reward):
+        codes.append("reward_not_finite")
+        problems.append("the reward is not a finite number")
+    elif episode.reward > 0:
+        verification = episode.verification
+        if verification is None or not verification.verified or not verification.evidence_sha256:  # R1
+            codes.append("unverified_reward")
+            problems.append("a positive reward needs a passed verification with recorded evidence")
+
+    if codes:
+        raise RewardIntegrityError("; ".join(problems), codes=codes)
+    return float(episode.reward)
 
 
 class Environment(Protocol):

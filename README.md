@@ -8,8 +8,13 @@ A model-agnostic, provenance-first tool for producing language models: adapt an 
 checkpoint (`base`, the default, e.g. Olmo 3) or initialise a new one (`scratch`), with
 pinned data, cost estimates up front, deterministic training order and promotion gates.
 
-**Status: specification under review. Nothing is implemented yet.** The package contains
-interface stubs, and the contract tests fail on purpose until the spec is agreed.
+**Status: the core is implemented; no training backend exists yet.** Everything up to and
+around training works and is tested on a CPU: converting raw files into pinned shards,
+validating a recipe, estimating VRAM and GPU-hours, deterministic data order with exact
+resume, stability guardrails, post-training locks and promotion gates. What is missing is
+the adapter that hands a recipe to a training engine, so the tool cannot train a model yet.
+The estimator's activation-memory constants are uncalibrated placeholders until a backend
+can measure real steps.
 
 | Read | For |
 |---|---|
@@ -18,14 +23,47 @@ interface stubs, and the contract tests fail on purpose until the spec is agreed
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | the minimal vertical slice, file layout and backend adapter contract |
 | [tests/](tests/) | one contract test per invariant |
 
-## Run the contract tests
+## Raw data formats
+
+| Format | Suffixes | Becomes | Needs |
+|---|---|---|---|
+| Plain text, Markdown | `.txt` `.text` `.md` `.markdown` | one record per file | |
+| HTML | `.html` `.htm` | one record: visible text, no scripts, styles or navigation | |
+| XML | `.xml` | one record per file, or per element named in a mapping | |
+| Word | `.docx` | one record: body paragraphs and table cells | |
+| PDF | `.pdf` | one record; scanned PDFs are rejected as `needs_ocr` | `pypdf` |
+| JSON, JSON Lines | `.json` `.jsonl` `.ndjson` | one record per object | a `text` field or a mapping |
+| CSV, TSV | `.csv` `.tsv` | one record per row | a `text` column or a mapping |
+| Excel | `.xlsx` `.xlsm` `.xls` | one record per row, sheet by sheet | `openpyxl` / `xlrd`, and a `text` column or a mapping |
+
+Legacy binary Word files (`.doc`) are not read: they are rejected as `needs_conversion`, so
+save them as `.docx` first. Anything a file cannot give is reported with a reason; nothing
+is dropped silently.
+
+```python
+from pathlib import Path
+from llmframework.ingest import Source, convert
+
+report = convert(
+    [
+        Source(Path("raw/handbook.pdf"), license="CC-BY-4.0"),
+        Source(Path("raw/tickets.csv"), license="Apache-2.0", mapping={"text": "description"}),
+        Source(Path("raw/wiki"), license="CC-BY-SA-4.0"),  # a folder: every file under it
+    ],
+    Path("data"),
+)
+print(report.manifest.id, report.records, report.rejections)
+```
+
+## Install and run the tests
 
 ```
-python -m pip install pytest
+python -m pip install -e ".[dev]"
 python -m pytest
 ```
 
-Expected today: every test fails with `NotImplementedError`.
+The core has no required dependencies. `pip install "llmframework[formats]"` adds the
+readers for PDF and Excel files.
 
 ## Licence
 

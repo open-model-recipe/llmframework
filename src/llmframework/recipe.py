@@ -27,8 +27,25 @@ the family is ``moe``), ``tokenizer_sha256``, ``seed`` and ``schedule``.
 
 from __future__ import annotations
 
+import copy
+import hashlib
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping
+
+from llmframework.errors import PreflightError, ValidationError
+from llmframework.manifest import LicensePolicy, canonical_json
+from llmframework.stages import validate_stage
+
+SPEC_VERSION = 1
+MODES = ("base", "scratch")
+TRANSFORMS = frozenset({"moe_upcycle", "depth_upscale"})
+ACKNOWLEDGEMENT = "architecture-change"
+ON_NAN = frozenset({"rollback", "abort"})
+
+_HEX40 = re.compile(r"[0-9a-f]{40}")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_BLUEPRINT_SIZES = ("vocab_size", "d_model", "n_layers", "n_heads", "max_seq_len")
 
 
 @dataclass(frozen=True)
@@ -60,7 +77,41 @@ class Recipe:
     @property
     def hash(self) -> str:
         """SHA-256 of the canonical JSON form of the document."""
-        raise NotImplementedError
+        return hashlib.sha256(canonical_json(self.doc).encode("utf-8")).hexdigest()
+
+    @property
+    def init(self) -> Mapping[str, Any]:
+        return self.doc["init"]
+
+    @property
+    def stages(self) -> tuple[Mapping[str, Any], ...]:
+        return tuple(self.doc.get("stages") or ())
+
+    @property
+    def manifest_id(self) -> str:
+        return self.doc["data"]["manifest"]
+
+    @property
+    def license_policy(self) -> LicensePolicy | None:
+        """The licence allow-list, or None when the recipe declares none."""
+        licenses = self.doc["data"].get("licenses")
+        return None if licenses is None else LicensePolicy(frozenset(licenses))
+
+
+def _is_hex(pattern: re.Pattern[str], value: Any) -> bool:
+    return isinstance(value, str) and bool(pattern.fullmatch(value))
+
+
+def _positive(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
 
 
 def parse_recipe(doc: Mapping[str, Any]) -> Recipe:
@@ -71,8 +122,125 @@ def parse_recipe(doc: Mapping[str, Any]) -> Recipe:
     ``missing_tokenizer``, ``missing_seed``, ``missing_schedule``, ``missing_moe_config``,
     ``context_exceeds_blueprint``, ``transform_not_acknowledged``, ``missing_budget``,
     ``missing_abort_policy``, ``unpinned_manifest``.
+
+    Also: ``not_a_mapping``, ``unsupported_spec``, ``missing_name``, ``invalid_blueprint``,
+    ``unknown_transform``, ``invalid_architecture_pin``, ``invalid_licenses``,
+    ``missing_stages``, ``duplicate_stage``, and the stage codes of
+    ``llmframework.stages.validate_stage``.
     """
-    raise NotImplementedError
+    if not isinstance(doc, Mapping):
+        raise ValidationError("a recipe must be a mapping", codes=["not_a_mapping"])
+
+    problems: list[tuple[str, str]] = []
+
+    def problem(code: str, message: str) -> None:
+        problems.append((code, message))
+
+    if doc.get("spec") != SPEC_VERSION:
+        problem("unsupported_spec", f"spec must be {SPEC_VERSION}, got {doc.get('spec')!r}")
+    name = doc.get("name")
+    if not isinstance(name, str) or not name.strip():
+        problem("missing_name", "the recipe needs a name")
+
+    init = _mapping(doc.get("init"))
+    mode = init.get("mode")
+    stages = doc.get("stages")
+    stages = [s for s in stages if isinstance(s, Mapping)] if isinstance(stages, (list, tuple)) else []
+
+    if mode not in MODES:  # P1
+        problem("unknown_mode", f"init.mode must be one of {', '.join(MODES)}; got {mode!r}")
+
+    if not _is_hex(_HEX64, init.get("tokenizer_sha256")):  # P3, P10
+        problem("missing_tokenizer", "init.tokenizer_sha256 must be the 64-hex SHA-256 of the tokenizer")
+
+    if mode == "base":
+        if not init.get("checkpoint"):
+            problem("missing_checkpoint", "a base recipe must name its checkpoint")
+        if not _is_hex(_HEX40, init.get("revision")):  # P2
+            problem("unpinned_revision",
+                    f"init.revision must be a full 40-hex commit, not {init.get('revision')!r}")  # fmt: skip
+        if "blueprint" in init:  # P4
+            problem("ambiguous_init", "a base recipe takes its architecture from the checkpoint, not a blueprint")
+        if "architecture_sha256" in init and not _is_hex(_HEX64, init["architecture_sha256"]):
+            problem("invalid_architecture_pin", "init.architecture_sha256 must be 64 hex characters")
+        transforms = init.get("transforms") or []
+        for index, transform in enumerate(transforms if isinstance(transforms, (list, tuple)) else [transforms]):
+            transform = _mapping(transform)
+            kind = transform.get("kind")
+            if kind not in TRANSFORMS:
+                problem("unknown_transform", f"transform #{index + 1}: unknown kind {kind!r}")
+            if transform.get("acknowledge") != ACKNOWLEDGEMENT:  # P8
+                problem("transform_not_acknowledged",
+                        f"transform #{index + 1} ({kind}) needs `acknowledge: {ACKNOWLEDGEMENT}`")  # fmt: skip
+
+    if mode == "scratch":
+        for field in ("checkpoint", "revision", "transforms"):  # P10
+            if init.get(field):
+                problem("ambiguous_init", f"a scratch recipe must not carry init.{field}")
+        if isinstance(init.get("seed"), bool) or not isinstance(init.get("seed"), int):
+            problem("missing_seed", "a scratch recipe needs an integer init.seed")
+        if not _mapping(init.get("schedule")):
+            problem("missing_schedule", "a scratch recipe needs init.schedule")
+        blueprint = init.get("blueprint")
+        if not isinstance(blueprint, Mapping) or not blueprint:
+            problem("missing_blueprint", "a scratch recipe needs init.blueprint")
+        else:
+            family = blueprint.get("family")
+            bad = [f for f in _BLUEPRINT_SIZES if not _positive_int(blueprint.get(f))]
+            if family not in ("dense", "moe"):
+                bad.insert(0, "family")
+            if bad:
+                problem("invalid_blueprint", f"blueprint fields missing or invalid: {', '.join(bad)}")
+            if family == "moe":  # P12
+                moe = _mapping(blueprint.get("moe"))
+                experts, top_k = moe.get("experts"), moe.get("top_k")
+                if not (_positive_int(experts) and _positive_int(top_k) and top_k <= experts):
+                    problem("missing_moe_config", "an moe blueprint needs moe.experts and moe.top_k (top_k ≤ experts)")
+            limit = blueprint.get("max_seq_len")
+            if _positive_int(limit):  # P13
+                for stage in stages:
+                    length = stage.get("max_seq_len")
+                    if _positive_int(length) and length > limit:
+                        problem("context_exceeds_blueprint",
+                                f"stage {stage.get('name')} needs context {length}, the blueprint allows {limit}")  # fmt: skip
+
+    budget = _mapping(doc.get("budget"))  # P14
+    limits = [budget.get(key) for key in ("max_gpu_hours", "max_train_tokens") if budget.get(key) is not None]
+    if not limits or not all(_positive(limit) for limit in limits):
+        problem("missing_budget", "budget needs a positive max_gpu_hours and/or max_train_tokens")
+
+    abort = _mapping(doc.get("abort"))  # P15
+    factor = abort.get("loss_spike_factor")
+    if not (_positive(factor) and factor > 1 and abort.get("on_nan") in ON_NAN):
+        problem("missing_abort_policy",
+                "abort needs loss_spike_factor (> 1) and on_nan (rollback or abort)")  # fmt: skip
+
+    data = _mapping(doc.get("data"))
+    if not _is_hex(_HEX64, data.get("manifest")):  # P16
+        problem("unpinned_manifest", "data.manifest must be a manifest id (64 hex), not a path or a name")
+    licenses = data.get("licenses")
+    if licenses is not None and not (
+        isinstance(licenses, (list, tuple)) and licenses and all(isinstance(x, str) and x for x in licenses)
+    ):
+        problem("invalid_licenses", "data.licenses must be a non-empty list of licence identifiers")
+
+    if not stages:
+        problem("missing_stages", "the recipe needs at least one stage")
+    seen: set[Any] = set()
+    for stage in stages:
+        if stage.get("name") in seen:
+            problem("duplicate_stage", f"stage name {stage.get('name')} is used twice")
+        seen.add(stage.get("name"))
+        try:
+            validate_stage(stage)
+        except ValidationError as error:
+            for code in error.codes:
+                problem(code, str(error))
+
+    if problems:
+        messages = list(dict.fromkeys(message for _, message in problems))
+        raise ValidationError("; ".join(messages), codes=list(dict.fromkeys(code for code, _ in problems)))
+    return Recipe(name=name, mode=mode, doc=copy.deepcopy(dict(doc)))
 
 
 def preflight(recipe: Recipe, *, tokenizer: TokenizerInfo, checkpoint: CheckpointInfo | None = None) -> None:
@@ -80,6 +248,66 @@ def preflight(recipe: Recipe, *, tokenizer: TokenizerInfo, checkpoint: Checkpoin
 
     Raises ``PreflightError`` carrying every problem found. Codes: ``tokenizer_mismatch``,
     ``vocab_mismatch``, ``revision_mismatch``, ``architecture_mismatch``,
-    ``license_not_allowed``, ``checkpoint_required``.
+    ``license_not_allowed``, ``checkpoint_required``; also ``checkpoint_mismatch`` and
+    ``context_exceeds_positions``.
     """
-    raise NotImplementedError
+    problems: list[tuple[str, str]] = []
+    init = recipe.init
+    pinned_tokenizer = init["tokenizer_sha256"]
+
+    if tokenizer.sha256 != pinned_tokenizer:  # P3, P11
+        problems.append(("tokenizer_mismatch",
+                         f"the tokenizer in use hashes to {tokenizer.sha256[:12]}…, "
+                         f"the recipe pins {pinned_tokenizer[:12]}…"))  # fmt: skip
+
+    if recipe.mode == "scratch":
+        vocab = init["blueprint"]["vocab_size"]
+        if vocab != tokenizer.vocab_size:  # P11
+            problems.append(("vocab_mismatch",
+                             f"blueprint.vocab_size is {vocab}, the tokenizer has {tokenizer.vocab_size}"))  # fmt: skip
+    elif checkpoint is None:
+        problems.append(("checkpoint_required", "a base recipe cannot be checked without its resolved checkpoint"))
+    else:
+        if checkpoint.id != init["checkpoint"]:
+            problems.append(("checkpoint_mismatch",
+                             f"resolved checkpoint {checkpoint.id}, the recipe names {init['checkpoint']}"))  # fmt: skip
+        if checkpoint.revision != init["revision"]:  # P5
+            problems.append(("revision_mismatch",
+                             f"resolved revision {checkpoint.revision[:12]}…, pinned {init['revision'][:12]}…"))  # fmt: skip
+        if checkpoint.tokenizer_sha256 != pinned_tokenizer:  # P3
+            problems.append(("tokenizer_mismatch",
+                             f"the checkpoint was trained with tokenizer {checkpoint.tokenizer_sha256[:12]}…, "
+                             f"the recipe pins {pinned_tokenizer[:12]}…"))  # fmt: skip
+        if checkpoint.vocab_size != tokenizer.vocab_size:
+            problems.append(("vocab_mismatch",
+                             f"the checkpoint has {checkpoint.vocab_size} tokens, "
+                             f"the tokenizer {tokenizer.vocab_size}"))  # fmt: skip
+        pin = init.get("architecture_sha256")
+        if pin is not None and pin != checkpoint.architecture_sha256:  # P6
+            problems.append(("architecture_mismatch",
+                             f"the checkpoint's architecture hashes to {checkpoint.architecture_sha256[:12]}…, "
+                             f"pinned {pin[:12]}…"))  # fmt: skip
+        for transform in init.get("transforms") or ():
+            if transform.get("kind") == "moe_upcycle" and checkpoint.family != "dense":  # P9
+                problems.append(("architecture_mismatch",
+                                 f"moe_upcycle needs a dense checkpoint; this one is {checkpoint.family}"))  # fmt: skip
+        policy = recipe.license_policy
+        if policy is not None and checkpoint.license not in policy.allowed:  # P7
+            problems.append(("license_not_allowed",
+                             f"the checkpoint's licence {checkpoint.license} is not on the recipe's allow-list"))  # fmt: skip
+        positions = checkpoint.max_positions
+        for stage in recipe.stages:  # C2
+            length = stage.get("max_seq_len")
+            if isinstance(length, int) and length > positions:
+                if stage.get("position_extension"):
+                    positions = length
+                else:
+                    problems.append(("context_exceeds_positions",
+                                     f"stage {stage.get('name')} needs {length} positions, "
+                                     f"the checkpoint has {positions}"))  # fmt: skip
+
+    if problems:
+        raise PreflightError(
+            "; ".join(message for _, message in problems),
+            codes=list(dict.fromkeys(code for code, _ in problems)),
+        )

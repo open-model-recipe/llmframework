@@ -5,9 +5,14 @@ Each test cites the invariant it enforces (``M2``, ``P3``, ...) from ``docs/SPEC
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
+import io
 import json
+import zipfile
+import zlib
+from xml.sax.saxutils import escape
 
 import pytest
 
@@ -131,3 +136,51 @@ def make_pdf(text: str | None) -> bytes:
     out += b"trailer\n<< /Size " + str(len(objects) + 1).encode() + b" /Root 1 0 R >>\n"
     out += b"startxref\n" + str(xref).encode() + b"\n%%EOF\n"
     return bytes(out)
+
+
+_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+
+def make_docx(body_xml: str) -> bytes:
+    """A minimal Word document whose body is ``body_xml`` (WordprocessingML, prefix ``w``)."""
+    document = f'<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{_W}"><w:body>{body_xml}</w:body></w:document>'
+    parts = {
+        "[Content_Types].xml": '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/'
+        'content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.'
+        'relationships+xml"/><Default Extension="xml" ContentType="application/vnd.openxmlformats-officedocument.'
+        'wordprocessingml.document.main+xml"/></Types>',
+        "_rels/.rels": '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/'
+        'relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'relationships/officeDocument" Target="word/document.xml"/></Relationships>',
+        "word/document.xml": document,
+    }
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in parts.items():
+            archive.writestr(name, content)
+    return out.getvalue()
+
+
+def paragraph(text: str) -> str:
+    return f"<w:p><w:r><w:t>{escape(text)}</w:t></w:r></w:p>"
+
+
+# A legacy Excel 97-2003 workbook, written once with xlwt and stored compressed. Sheet
+# "Notes": header (body, lang); "first xls row"; "second xls row"; an empty row; a row whose
+# body is the number 42. Sheet "Other": header (title) and one row: no content column.
+_XLS = (
+    "eNrtWE1o1EAU/iabbH/obnfrttAKJRSsWnsRL17aVUF7slYviii67UZduiaSjWg9aLX2KAieFC+FXvRQ9eIPiujNg1DRgyAIrR57"
+    "EhQ8tI1v3iZ1d82hC3Wxki/Mm5c33/xk5s2bJO9mk3NTjzrmUYF+RLDsNiBaYhOUGvybBKjcdaXq5/WU3BDrCg31tJBRDc9jb+vk"
+    "Gsr1noeCh+prksAXSsdwDoOWaeg1xB4eQ0bIMfQJlXxPwV1KcbTzuFpYjrDcwPIBc1+w3MWWGyz7iDsnjmI2Pdiz0/PjI0oXl8VJ"
+    "CjzhOp/Ysh2teCP9+MpNUeRq2G3nMvl/s6BTbcI0aOUGDNOwM/k5pGgJp/HD1YHv/l59pYf22toFyP6z3F4XYL+lqMA43JNCOuIk"
+    "YkipskSjDecYBWnoiRYNB5wzhr2I4xyC5V4l4rCVHaMsnzFPx4BTObvg6BfzBd22LpAzG2YcKBgjlpn1rRrg5Jy80QaYlk4ljmE6"
+    "lOfPnzV1at9olDGeY0KiLCbEeKc0kcyimfUk75cERf3Fe9/e7x8eSp9gyzifA8XTYpN8PLi4KmtQ5TiKzyIhuT0st7G8xq1uZL2D"
+    "ZYqYlHcPtXrKvgnmXOfSbupnB+NDenOJvoX0yYWDTzsnv6a3kj4zMH8pNfMxPYUumros1ZfXBHpFr7hzW+JZ2s+FF1c+s2z/I8bU"
+    "Kwlv7K53JDZjCY2sJlkW7+TsCI8vAviC+YrHF8yPeHwlgK8wX/X4Shk/UsF/SYwI8+UYJEOtYFxWGtmWxH2vRXWlxX6lBY9ldxRD"
+    "f6MWXqGslK9XrxCBXqGV+IEI9IOoP+8ImvcQIUKECBEiRIi1hfDevCLFDwp+W4l6Hxjyv84SpeXwN8l/i0Ow6HLos3QvTMptjFXl"
+    "P23QhN+WWGUd/3+hxGHq3cYohnkco1X7L72Zi9LnWXXFxNptoWr7X65mnH+5/199Vw5k"
+)
+
+
+def make_xls() -> bytes:
+    return zlib.decompress(base64.b64decode(_XLS))

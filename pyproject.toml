@@ -5,20 +5,25 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llmframework"
-version = "0.0.1"
+version = "0.1.0"
 description = "A model-agnostic, provenance-first recipe tool for adapting, upcycling and training LLMs."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-# The core is pure Python on purpose: every rule in docs/SPEC.md is testable without a GPU.
+# The core is pure Python with no required dependencies: every rule in docs/SPEC.md is
+# testable without a GPU. Training libraries belong to backend adapters, not here.
 dependencies = []
 
 [project.urls]
 Repository = "https://github.com/open-model-recipe/llmframework"
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+# Readers for the raw-data formats the standard library cannot parse: PDF, XLSX, XLS.
+# All permissively licensed (BSD-3-Clause, MIT, BSD). Without them those files are
+# rejected as `extractor_unavailable`; every other format works.
+formats = ["pypdf>=5", "openpyxl>=3.1", "xlrd>=2.0"]
+dev = ["pytest>=8", "pypdf>=5", "openpyxl>=3.1", "xlrd>=2.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

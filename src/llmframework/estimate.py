@@ -9,8 +9,11 @@ the probe (measure a few real steps) is meant to replace.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Mapping, Sequence
+
+from llmframework.errors import ResourceError
 
 GIB = 1024**3
 
@@ -18,6 +21,16 @@ GIB = 1024**3
 FLOPS_PER_PARAM_TOKEN: Mapping[str, float] = {"full": 6.0, "lora": 4.0, "qlora": 4.0}
 
 VERDICTS = ("fits", "marginal", "exceeds")
+
+METHODS = ("full", "lora", "qlora")  # also the order in which `recommend` tries them
+
+# --- Memory constants. Everything marked "placeholder" is uncalibrated: a probe run is
+# --- meant to replace it (§4.3).
+QUANTIZED_WEIGHT_BYTES = 0.5  # 4-bit frozen weights under QLoRA
+ADAPTER_BYTES = 4.0  # LoRA adapters, their gradients and optimizer states are fp32
+OPTIMIZER_STATES = 2  # AdamW: first and second moment
+ACTIVATION_BYTES = 2.0  # activations under bf16 autocast
+LORA_TRAINABLE_FRACTION = 0.005  # adapter size assumed when a workload does not give one
 
 
 @dataclass(frozen=True)
@@ -29,6 +42,14 @@ class Range:
 
 # Model FLOPs utilisation: the share of a device's peak FLOP/s that training achieves.
 MFU = Range(low=0.20, expected=0.35, high=0.50)
+
+# Placeholder: tensors of size (batch × seq × d_model) kept per layer for the backward pass.
+ACTIVATIONS_PER_LAYER = Range(low=8.0, expected=16.0, high=24.0)
+# Placeholder: runtime context in GiB, and the fragmentation margin as a share of the rest.
+RUNTIME_GIB = Range(low=0.5, expected=0.75, high=1.0)
+FRAGMENTATION = Range(low=0.03, expected=0.07, high=0.10)
+# Share of linear speed-up kept when training on several devices.
+SCALING_EFFICIENCY = Range(low=0.80, expected=0.90, high=1.00)
 
 
 @dataclass(frozen=True)
@@ -65,8 +86,131 @@ class Estimate:
     suggestions: tuple[str, ...]  # non-empty when the verdict is "exceeds"
 
 
+def _check(workload: Workload, hardware: Hardware, mfu: Range) -> None:
+    if workload.method not in METHODS:
+        raise ValueError(f"unknown method {workload.method!r}; expected one of {', '.join(METHODS)}")
+    positive = {
+        "params": workload.params, "train_tokens": workload.train_tokens, "seq_len": workload.seq_len,
+        "batch_size": workload.batch_size, "d_model": workload.d_model, "n_layers": workload.n_layers,
+        "weight_bytes": workload.weight_bytes, "vram_gib": hardware.vram_gib,
+        "peak_flops": hardware.peak_flops, "count": hardware.count,
+    }  # fmt: skip
+    bad = [name for name, value in positive.items() if not (math.isfinite(value) and value > 0)]
+    if bad:
+        raise ValueError(f"must be positive and finite: {', '.join(bad)}")
+    if not 0 < mfu.low <= mfu.expected <= mfu.high <= 1:
+        raise ValueError("MFU must satisfy 0 < low <= expected <= high <= 1")
+
+
+def trainable_params(workload: Workload) -> float:
+    """Parameters that receive gradients."""
+    if workload.trainable_params is not None:
+        return workload.trainable_params
+    return workload.params if workload.method == "full" else workload.params * LORA_TRAINABLE_FRACTION
+
+
 def estimate(workload: Workload, hardware: Hardware, mfu: Range = MFU) -> Estimate:
-    raise NotImplementedError
+    """VRAM per device, GPU-hours and wall-clock time for one training workload (E1–E8)."""
+    _check(workload, hardware, mfu)
+    method = workload.method
+    trainable = trainable_params(workload)
+    active = workload.active_params if workload.active_params is not None else workload.params
+
+    # ---- compute (E1, E2): only the parameters a token passes through cost FLOPs
+    flops = FLOPS_PER_PARAM_TOKEN[method] * active * workload.train_tokens
+    gpu_hours = Range(*(flops / (hardware.peak_flops * u) / 3600 for u in (mfu.high, mfu.expected, mfu.low)))
+    if hardware.count == 1:
+        wall_hours = gpu_hours
+    else:
+        wall_hours = Range(
+            gpu_hours.low / (hardware.count * SCALING_EFFICIENCY.high),
+            gpu_hours.expected / (hardware.count * SCALING_EFFICIENCY.expected),
+            gpu_hours.high / (hardware.count * SCALING_EFFICIENCY.low),
+        )
+
+    # ---- memory (E4–E6): every parameter is held, whether or not a token uses it
+    if method == "full":
+        trainable_bytes = workload.weight_bytes
+        weights = workload.params * workload.weight_bytes
+    else:
+        trainable_bytes = ADAPTER_BYTES
+        frozen_bytes = min(workload.weight_bytes, QUANTIZED_WEIGHT_BYTES) if method == "qlora" else workload.weight_bytes
+        weights = workload.params * frozen_bytes + trainable * ADAPTER_BYTES
+    gradients = trainable * trainable_bytes
+    optimizer = trainable * trainable_bytes * OPTIMIZER_STATES
+    certain = weights + gradients + optimizer  # arithmetic, not heuristic
+
+    token_slab = workload.batch_size * workload.seq_len * workload.d_model * ACTIVATION_BYTES
+
+    def activations(per_layer: float) -> float:
+        if workload.grad_checkpointing:  # one boundary tensor per layer, plus one layer recomputed in full
+            return token_slab * (workload.n_layers + per_layer)
+        return token_slab * workload.n_layers * per_layer
+
+    def total(point: str) -> tuple[float, float, float]:
+        acts = activations(getattr(ACTIVATIONS_PER_LAYER, point))
+        overhead = getattr(RUNTIME_GIB, point) * GIB + getattr(FRAGMENTATION, point) * (certain + acts)
+        return acts, overhead, certain + acts + overhead
+
+    acts, overhead, expected = total("expected")
+    vram = Range(total("low")[2] / GIB, expected / GIB, total("high")[2] / GIB)
+    breakdown = {
+        "weights": weights / GIB,
+        "gradients": gradients / GIB,
+        "optimizer": optimizer / GIB,
+        "activations": acts / GIB,
+        "overhead": overhead / GIB,
+    }
+
+    # ---- verdict (E7)
+    if vram.high <= hardware.vram_gib:
+        verdict, suggestions = "fits", ()
+    elif vram.expected <= hardware.vram_gib:
+        verdict = "marginal"
+        suggestions = ("run a probe: the expected figure fits but the upper bound does not",)
+    else:
+        verdict, suggestions = "exceeds", _suggestions(workload)
+
+    assumptions = (
+        f"compute: {FLOPS_PER_PARAM_TOKEN[method]:g} FLOPs per active parameter per token for {method}"
+        + ("" if method == "full" else " (a heuristic, not yet calibrated)"),
+        f"MFU (share of peak FLOP/s achieved) between {mfu.low:g} and {mfu.high:g}, expected {mfu.expected:g}",
+        f"device peak of {hardware.peak_flops:.3g} FLOP/s as given for {hardware.name}; not verified",
+        f"weights at {workload.weight_bytes:g} bytes per parameter"
+        + (f", frozen weights quantised to {QUANTIZED_WEIGHT_BYTES:g} bytes" if method == "qlora" else ""),
+        f"{trainable:.3g} trainable parameters at {trainable_bytes:g} bytes, AdamW with {OPTIMIZER_STATES} states"
+        + ("" if workload.trainable_params is not None or method == "full"
+           else f" (adapters assumed to be {LORA_TRAINABLE_FRACTION:.1%} of the model)"),
+        f"activation memory is an uncalibrated placeholder: {ACTIVATIONS_PER_LAYER.low:g} to "
+        f"{ACTIVATIONS_PER_LAYER.high:g} tensors of batch × context × width per layer, at "
+        f"{ACTIVATION_BYTES:g} bytes" + (", with gradient checkpointing" if workload.grad_checkpointing else ""),
+        f"overhead: {RUNTIME_GIB.expected:g} GiB runtime plus {FRAGMENTATION.expected:.0%} fragmentation",
+        "every device holds a full copy of the model (data parallel, no sharding)"
+        + ("" if hardware.count == 1
+           else f"; {hardware.count} devices keep {SCALING_EFFICIENCY.low:.0%} to "
+                f"{SCALING_EFFICIENCY.high:.0%} of linear speed-up"),
+    )  # fmt: skip
+    return Estimate(vram, gpu_hours, wall_hours, verdict, breakdown, assumptions, suggestions)
+
+
+def _suggestions(workload: Workload) -> tuple[str, ...]:
+    """What to change when a workload does not fit, cheapest change first (E7)."""
+    out = []
+    if not workload.grad_checkpointing:
+        out.append("enable gradient checkpointing (less activation memory, slower steps)")
+    if workload.batch_size > 1:
+        out.append("use a smaller micro-batch with gradient accumulation")
+    if workload.method == "full":
+        out.append("train LoRA adapters instead of all weights")
+    if workload.method != "qlora":
+        out.append("use QLoRA: 4-bit frozen weights with LoRA adapters")
+    out += [
+        "shorten the context length",
+        "choose a smaller model",
+        "use devices with more VRAM, or a backend that shards the model across devices",
+    ]
+    return tuple(out)
+
 
 
 @dataclass(frozen=True)
@@ -101,5 +245,87 @@ def recommend(
 
     Raises ``ResourceError`` (codes ``insufficient_vram``, ``insufficient_budget`` and, for
     scratch, ``insufficient_data``) when nothing qualifies.
+
+    ``scratch`` trains all weights and also needs ``min_tokens_per_param`` tokens of data
+    per parameter. ``base`` tries ``full``, then ``lora``, then ``qlora`` for each
+    candidate. Only a ``fits`` verdict qualifies, and the *expected* GPU-hours must be
+    within the budget.
     """
-    raise NotImplementedError
+    if mode not in ("base", "scratch"):
+        raise ValueError(f"unknown mode {mode!r}")
+    if not candidates:
+        raise ValueError("no candidates given")
+    train_tokens = dataset_tokens * epochs
+    methods = ("full",) if mode == "scratch" else METHODS
+    ladder = sorted(candidates, key=lambda c: c.params, reverse=True)
+    passed_over: list[str] = []
+
+    if mode == "scratch":
+        largest_trainable = dataset_tokens / min_tokens_per_param
+        enough = [c for c in ladder if c.params <= largest_trainable]
+        passed_over += [
+            f"{c.name}: {dataset_tokens / c.params:.3g} tokens per parameter, below the minimum of "
+            f"{min_tokens_per_param:g}"
+            for c in ladder if c.params > largest_trainable
+        ]  # fmt: skip
+        if not enough:
+            smallest = ladder[-1]
+            raise ResourceError(
+                f"{dataset_tokens:.3g} tokens can train at most {largest_trainable:.3g} parameters from scratch at "
+                f"{min_tokens_per_param:g} tokens per parameter; the smallest candidate ({smallest.name}) has "
+                f"{smallest.params:.3g}. Adapt an existing checkpoint (base mode) instead, or add data.",
+                codes=["insufficient_data"],
+            )
+        ladder = enough
+
+    fits_memory = False
+    least_memory: tuple[float, str] | None = None
+    least_hours: tuple[float, str] | None = None
+    for candidate in ladder:
+        for method in methods:
+            workload = Workload(
+                params=candidate.params, train_tokens=train_tokens, seq_len=seq_len, batch_size=batch_size,
+                d_model=candidate.d_model, n_layers=candidate.n_layers, method=method,
+            )  # fmt: skip
+            result = estimate(workload, hardware)
+            label = f"{candidate.name} with {method}"
+            if result.verdict != "fits":
+                if least_memory is None or result.vram_gib.high < least_memory[0]:
+                    least_memory = (result.vram_gib.high, label)
+                passed_over.append(
+                    f"{label}: needs up to {result.vram_gib.high:.3g} GiB, {hardware.name} has {hardware.vram_gib:g}"
+                )
+                continue
+            fits_memory = True
+            if result.gpu_hours.expected > max_gpu_hours:
+                if least_hours is None or result.gpu_hours.expected < least_hours[0]:
+                    least_hours = (result.gpu_hours.expected, label)
+                passed_over.append(
+                    f"{label}: about {result.gpu_hours.expected:.3g} GPU-hours, over the budget of {max_gpu_hours:g}"
+                )
+                continue
+            reasons = [
+                f"{label} is the largest option that fits: up to {result.vram_gib.high:.3g} GiB of "
+                f"{hardware.vram_gib:g} GiB, and about {result.gpu_hours.expected:.3g} of {max_gpu_hours:g} GPU-hours "
+                f"(between {result.gpu_hours.low:.3g} and {result.gpu_hours.high:.3g})",
+            ]
+            if mode == "scratch":
+                reasons.append(
+                    f"{dataset_tokens / candidate.params:.3g} tokens of data per parameter, at least the "
+                    f"{min_tokens_per_param:g} required"
+                )
+            return Recommendation(candidate, method, result, tuple(reasons + passed_over))
+
+    if not fits_memory:
+        assert least_memory is not None
+        raise ResourceError(
+            f"nothing fits {hardware.vram_gib:g} GiB on {hardware.name}: the closest is {least_memory[1]}, which "
+            f"needs up to {least_memory[0]:.3g} GiB",
+            codes=["insufficient_vram"],
+        )
+    assert least_hours is not None
+    raise ResourceError(
+        f"nothing that fits memory is within {max_gpu_hours:g} GPU-hours: the cheapest is {least_hours[1]}, at "
+        f"about {least_hours[0]:.3g} GPU-hours",
+        codes=["insufficient_budget"],
+    )

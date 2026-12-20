@@ -35,7 +35,8 @@ def test_growing_curriculum_is_valid():
 
 def test_repeating_a_context_length_is_allowed():
     """C1: non-decreasing, e.g. SFT then RL at the same length."""
-    validate_curriculum(curriculum(8192, 8192, 16384), max_positions=MAX_POSITIONS)
+    stages = [stage("sft", 8192), stage("rl", 8192), stage("extend", 16384)]
+    validate_curriculum(stages, max_positions=MAX_POSITIONS)
 
 
 def test_shrinking_context_is_rejected():

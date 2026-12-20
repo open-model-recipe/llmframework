@@ -67,6 +67,8 @@ tests/
   test_guardrails.py          S1–S4
   test_estimate.py            E1–E9
   test_ingest.py              I1–I8
+  test_ingest_formats.py      I9–I12
+  test_pipeline.py            the slice end to end
 ```
 
 ## Backend adapter contract
@@ -102,12 +104,20 @@ Rules for adapters:
 | `scratch` dense pretraining | Olmo-core | TorchTitan |
 | `scratch` or upcycled MoE | TorchTitan | Olmo-core |
 
-## Order of implementation (after review)
+## Order of implementation
 
-1. `errors`, `manifest`, licence selection, then `ingest` for text, JSON and HTML.
+Done (the core, all of it tested on a CPU):
+
+1. `errors`, `manifest`, licence selection, and `ingest` for text, Markdown, HTML, XML,
+   DOCX, PDF, JSON, JSONL, CSV, TSV, XLSX and XLS.
 2. `recipe` validation and preflight.
 3. `dataloader`, `guardrails`, `gates`.
-4. `estimate` with placeholder constants, then the probe to calibrate them.
-5. Reference backend and the end-to-end slice.
-6. `stages` and `envs`; PDF extraction once the extractor is chosen.
-7. Real backends, one at a time, each behind the same contract tests.
+4. `estimate`, with placeholder activation constants.
+5. `stages` and `envs`.
+
+Still to do:
+
+6. Reference backend (`transformers` + PEFT) and a real end-to-end training run.
+7. The probe, to replace the estimator's placeholder constants with measurements.
+8. The run record (§8 of the spec) and a command-line entry point.
+9. Real backends, one at a time, each behind the same contract tests.

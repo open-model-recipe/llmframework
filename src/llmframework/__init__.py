@@ -1,7 +1,10 @@
 """llmframework: a model-agnostic, provenance-first recipe tool for producing LLMs.
 
-Status: interface stubs only. Every behaviour raises ``NotImplementedError`` until the
-spec (``docs/SPEC.md``) and the contract tests (``tests/``) have been reviewed.
+Status: the core is implemented and covered by the contract tests in ``tests/``: ingestion,
+manifests, recipe validation and preflight, resource estimation, the deterministic
+dataloader, guardrails, post-training locks and curricula, reward acceptance and promotion
+gates. Training backends (``llmframework.backends``) are a contract only: no adapter exists
+yet. The specification is ``docs/SPEC.md``.
 """
 
-__version__ = "0.0.1"
+__version__ = "0.1.0"

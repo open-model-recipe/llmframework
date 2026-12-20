@@ -1,10 +1,19 @@
 # llmframework — specification
 
-**Version 0.2, draft for review.** Nothing here is implemented yet beyond interface stubs;
-the contract tests in `tests/` fail on purpose until it is.
+**Version 0.3.** The core described here is implemented and the contract tests in `tests/`
+pass. Not implemented: backend adapters (§12), the probe (§4.3) and the run record (§8).
 
 Words in capitals (MUST, MUST NOT, SHOULD) are requirements. Every requirement that a
 machine can check has an ID such as `M3`; the test that enforces it cites the same ID.
+
+## What changed from v0.2
+
+1. **More raw formats** (§5): XML, DOCX, CSV, TSV, XLSX and XLS, with `I9`–`I12`. Legacy
+   `.doc` is rejected, not read.
+2. **Record ids** are defined (§5).
+3. **Only a positive reward needs verification** (`R1`); zero and negative rewards pass.
+4. **The rollback count is for the whole run** (`S3`); it never resets.
+5. **PDF extractor**: `pypdf`, as an optional dependency (§13).
 
 ## What changed from v0.1
 
@@ -163,13 +172,20 @@ improve over time.
 
 Converts raw files into canonical records, grouped into shards and described by a manifest.
 
-**Formats (v1)**: PDF (text layer), HTML, JSON, JSONL, plain text, Markdown. Extractors are
-plug-ins, each with a name and version. Scanned PDFs need OCR, which is out of scope for v1:
-they are rejected with `needs_ocr`, never emitted as empty documents.
+**Formats (v1)**: plain text, Markdown, HTML, XML, DOCX, PDF (text layer), JSON, JSONL, CSV,
+TSV, XLSX and XLS. Extractors are plug-ins keyed by file suffix, each with a name and
+version. PDF, XLSX and XLS need an optional library (`pypdf`, `openpyxl`, `xlrd`); where it
+is missing the file is rejected with `extractor_unavailable`. An extractor's version
+includes its library's version, because a new release may read the same file differently.
+Scanned PDFs need OCR, which is out of scope for v1: they are rejected with `needs_ocr`,
+never emitted as empty documents.
 
 **Canonical record**: `{id, text | messages, source: {path, sha256, license, extractor,
-extractor_version}}`. Shards are UTF-8 JSONL with sorted keys and `\n` line endings, so the
-same input always produces the same bytes.
+extractor_version}}`. `id` is the SHA-256 of the source file's hash, the record's position
+in that file and its content. `source.path` is relative to the folder containing all the
+inputs, so the result does not depend on where the corpus is mounted. Shards are UTF-8
+JSONL with sorted keys and `\n` line endings, so the same input always produces the same
+bytes. Text is normalised to NFC with `\n` line endings and no control characters.
 
 - `I1` Every input is accounted for: `discovered = converted + rejected`. Nothing is
   dropped silently; each rejection has a reason code.
@@ -181,6 +197,18 @@ same input always produces the same bytes.
 - `I6` A source with no licence is ingested into a shard quarantined as `unknown_license`.
 - `I7` Unsupported formats are rejected with `unsupported_format`.
 - `I8` The manifest produced by ingestion verifies against the files written.
+- `I9` Tables (CSV, TSV, XLSX, XLS) give one record per row. The first row is the header.
+  Like JSON, they need a `text` column or a mapping; the content column is never guessed.
+  A row with no content is rejected individually; a wholly empty row is not data.
+- `I10` Legacy binary `.doc` is rejected with `needs_conversion`. It is not read.
+- `I11` XML gives one record per file: the text content, with inline markup kept inside
+  its sentence. A mapping may name the element that delimits records and the element
+  holding the content.
+- `I12` XML that declares entities is rejected with `unsafe_xml` (entity declarations are
+  how XML bombs and local-file reads are built). This applies to DOCX parts as well.
+
+A file that yields no record gets exactly one whole-file rejection, which is what makes
+`I1` checkable.
 
 Planned but not in the first slice: near-duplicate removal, PII and secret scanning,
 language identification, table extraction.
@@ -222,8 +250,13 @@ The batch at a given step is a pure function of
 - `D6` Across ranks, batches are disjoint and together form the global batch.
 
 When the record count is not a multiple of the global batch, the stream runs on into the
-next epoch's shuffle rather than dropping records (not yet covered by a test). A loader
-with nothing to load after filtering is an error (`no_data`), not an empty epoch.
+next epoch's shuffle rather than dropping or padding records. A loader with nothing to
+load after filtering is an error (`no_data`), not an empty epoch. A resumed loader must
+select the same shards as the run it continues (`selection_mismatch`).
+
+The shuffle is a keyed pseudo-random permutation of record indices, computed per record.
+Nothing proportional to the dataset is held in memory, and the order is the same on every
+platform.
 
 Bit-identical *weights* after resume are only promised on the same backend, version and
 hardware. Elsewhere the promise is identical data order.
@@ -241,7 +274,8 @@ collapse for MoE (expert-load entropy below a threshold), and budget overrun.
 
 - `S1` Stable training continues.
 - `S2` A spike or a non-finite loss triggers a rollback to the last good checkpoint.
-- `S3` After `max_rollbacks` the run aborts.
+- `S3` After `max_rollbacks` the run aborts. The count is for the whole run and never
+  resets.
 - `S4` Router collapse triggers a rollback; balanced load does not.
 - A rollback MUST restore the dataloader state **and** change something (skip the offending
   batches or scale the learning rate). The change is written to the run record.
@@ -281,7 +315,8 @@ A lock is `(role, id, version, sha256)`. Roles: `constitution` (the versioned pr
 An environment exposes `reset`, `step`, `snapshot`, `restore` and `verify`. The sandbox has
 no network by default, enforces time and resource limits, and logs the full trajectory.
 
-- `R1` A positive reward without verification is rejected.
+- `R1` A positive reward without verification is rejected. Zero and negative rewards need
+  none: nothing is gained by faking a failure.
 - `R2` Protected paths (tests, verifier, reward code) are hashed before and after an
   episode. Any change rejects the episode, even if verification passed.
 - `R3` No reward and no verification is a legitimate zero.
@@ -351,11 +386,17 @@ only for pretraining. v0.1 listed it for both; this draft assumes pretraining on
 
 1. ~~Name and licence.~~ Settled: `llmframework`, in the `open-model-recipe`
    organisation, under Apache-2.0.
-2. **PDF extractor**: `pypdf` or `pdfminer.six` (permissive). PyMuPDF extracts better but
-   is AGPL-3.0, which would constrain the whole project.
+2. **PDF extractor**: implemented with `pypdf` (BSD-3-Clause) as an optional dependency.
+   Provisional: extractors are plug-ins, so `pdfminer.six` can replace it. PyMuPDF
+   extracts better but is AGPL-3.0, which would constrain the whole project.
 3. **Shard format**: uncompressed JSONL (simple, deterministic) now; Parquet or zstd later?
 4. **Verification cost**: hashing a multi-terabyte corpus before every run is slow. Allow a
    cached attestation, or hash while streaming?
 5. **Unverified rewards**: strictly zero (this draft), or allowed as bounded shaping?
 6. **Hardware table**: who maintains peak-FLOP/s figures, and from which source?
 7. **What "upscaling" covers**: this draft includes MoE upcycling and depth up-scaling.
+8. **Legacy `.doc`**: rejected for now. Reading it needs either a converter such as
+   LibreOffice on the machine (which makes the output depend on that installation) or a
+   binary-format parser that would have to be proven against real files.
+9. **Budget check**: a recommendation must fit the *expected* GPU-hours. Should it have to
+   fit the upper bound instead?
