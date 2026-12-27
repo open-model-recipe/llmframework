@@ -123,7 +123,8 @@ def test_describe_prints_what_a_recipe_pins(tmp_path, capsys):
 # ------------------------------------------------------------------ train
 
 CAPABILITIES = {
-    "reference": frozenset({"base", "scratch", "dense", "moe", "moe_upcycle", "full", "lora", "pretrain", "sft"}),
+    "reference": frozenset({"base", "scratch", "dense", "moe", "matmulfree", "moe_upcycle", "ternary_experts", "full", "lora",
+                            "pretrain", "sft"}),
     "llamafactory": frozenset({"base", "scratch", "dense", "full", "lora", "qlora", "pretrain", "sft", "dpo", "kto",
                                "reward_model"}),
 }  # fmt: skip

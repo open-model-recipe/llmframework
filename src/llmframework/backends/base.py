@@ -17,7 +17,7 @@ from typing import Any, Iterable, Iterator, Mapping, Protocol
 from llmframework.dataloader import DeterministicLoader
 from llmframework.ingest import RecordStore
 from llmframework.manifest import canonical_json, sha256_file
-from llmframework.recipe import TRANSFORMS, CheckpointInfo, Recipe, TokenizerInfo
+from llmframework.recipe import ROUTED_TRANSFORMS, TRANSFORMS, CheckpointInfo, Recipe, TokenizerInfo
 from llmframework.stages import STAGE_KINDS
 
 MODES = frozenset({"base", "scratch"})
@@ -41,17 +41,21 @@ def stage_needs(recipe: Recipe, stage: Mapping[str, Any], checkpoint: Checkpoint
     if recipe.mode == "scratch":
         family = recipe.init["blueprint"]["family"]
     else:
-        family = "moe" if "moe_upcycle" in transforms else (checkpoint.family if checkpoint else "dense")
+        family = "moe" if ROUTED_TRANSFORMS & set(transforms) else (checkpoint.family if checkpoint else "dense")
     return frozenset({recipe.mode, family, stage_method(recipe, stage), stage.get("kind"), *transforms})
 
 
 def tree_sha256(path: Path) -> str:
     """Content hash of a directory (or a single file): the names and SHA-256 of every file
-    under it. Used to identify a checkpoint by what it contains."""
+    under it. Used to identify a checkpoint by what it contains.
+
+    Files in a folder whose name starts with a dot are not part of it: a download tool's
+    own notes (``.cache``) or a ``.git`` are not the model, and change when nothing else has."""
     path = Path(path)
     if path.is_file():
         return sha256_file(path)
-    files = sorted(p for p in path.rglob("*") if p.is_file())
+    files = sorted(p for p in path.rglob("*")
+                   if p.is_file() and not any(part.startswith(".") for part in p.relative_to(path).parts[:-1]))  # fmt: skip
     listing = [[p.relative_to(path).as_posix(), sha256_file(p)] for p in files]
     return hashlib.sha256(canonical_json(listing).encode("utf-8")).hexdigest()
 

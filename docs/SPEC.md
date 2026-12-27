@@ -1,12 +1,41 @@
 # llmframework — specification
 
-**Version 0.14.** Everything described here is implemented and tested unless it says
+**Version 0.16.** Everything described here is implemented and tested unless it says
 otherwise. Not implemented: backends other than the reference and LLaMA-Factory backends
 (§12), the `depth_upscale` transform, and a command for estimating (§2.1).
 
 The README is where to start: it shows how to install, convert data, write a recipe and
 train, and which stages and methods to choose; `WALKTHROUGHS.md` has a complete example
 for each way of training. This document is the rules.
+
+## What changed from v0.15
+
+1. **Ternary experts** (§3.5, `X1`–`X5`): a `ternary_experts` transform gives every layer
+   of a dense checkpoint a router and experts with ternary weights beside its own MLP,
+   which stays as it is. A stage's `trainable: experts` trains the routers and experts
+   alone. `recipe --ternary-experts N` writes the recipe.
+2. **A `pack` command** (§2.1, `X6`) writes a model with ternary experts for running,
+   each expert weight stored as two bits.
+3. A recipe has at most one transform that makes a mixture of experts
+   (`conflicting_transforms`).
+4. **Released checkpoints as they are.** A checkpoint may have room for more tokens than
+   its tokenizer uses (`P3`); files in a folder whose name starts with a dot are not
+   part of a local checkpoint's revision; a model card's `license: other` with a
+   `license_name` is `LicenseRef-<name>` (§12.1).
+5. **Precision of training** (§12.1): the reference backend trains weights in 32 bits
+   whatever the checkpoint stores, leaves frozen ones as stored, and has an `autocast`
+   stage parameter.
+
+## What changed from v0.14
+
+1. **MatMul-free models** (§3.4, `Q1`–`Q5`) are a third family beside `dense` and `moe`:
+   ternary weights, 8-bit layer inputs and a recurrent unit in place of attention. The
+   reference backend builds one from a blueprint and adapts a checkpoint of one, with
+   `full` training, in the checkpoint format of the models their authors released.
+2. **Two implementations** (`Q4`): this project's own, in plain PyTorch, runs anywhere;
+   the authors' package (`mmfreelm`) is installed by `install.py` where it can run and is
+   used where its GPU kernels work. A stage's `matmulfree_kernels` parameter chooses.
+3. **`recipe --matmulfree`** (`Q5`) writes the recipe for a new one.
 
 ## What changed from v0.13
 
@@ -171,7 +200,7 @@ by `(recipe hash, manifest id, backend name + version, hardware profile)`.
 
 ### 2.1 Command line
 
-`python install.py [--older-gpu | --torch SPEC] [--check]`, from a clone, installs the
+`python install.py [--older-gpu | --torch SPEC] [--check] [--no-mmfreelm]`, from a clone, installs the
 project and everything its commands need into the Python that runs it.
 
 - `W5` After installing it MUST check each part a command needs (the project, PyTorch,
@@ -195,7 +224,7 @@ nothing was produced, 2 it could not be done (the reason is printed with its cod
   (`path`, `license`, `format`, `mapping`, `options`) for inputs that differ; its paths
   are relative to the file. The raw files are never changed, and a folder that already holds shards is
   never written over.
-- `recipe --data DIR... (--checkpoint [NAME=]DIR | --tokenizer FILE) [--eval DIR...] [--name NAME] [--method lora|qlora|full] [--max-seq-len N] [--batch-size N] [--max-gpu-hours H] [--moe EXPERTS] [--d-model N] [--n-layers N] [--n-heads N] [--out FILE]`:
+- `recipe --data DIR... (--checkpoint [NAME=]DIR | --tokenizer FILE) [--eval DIR...] [--name NAME] [--method lora|qlora|full] [--max-seq-len N] [--batch-size N] [--max-gpu-hours H] [--moe EXPERTS] [--ternary-experts EXPERTS] [--matmulfree] [--d-model N] [--n-layers N] [--n-heads N] [--out FILE]`:
   writes a recipe (YAML, or JSON if `FILE` ends in `.json`; default `recipe.yaml`) and
   prints its stages and the `train` command for it.
   - `W1` There is one stage for each `--data` folder, by the kind of its records: text
@@ -218,6 +247,8 @@ nothing was produced, 2 it could not be done (the reason is printed with its cod
 - `describe PATH [--name NAME]`: the values a recipe pins for a checkpoint directory
   (revision, tokenizer hash, architecture hash) or for a `tokenizer.json` (hash and
   vocabulary size), printed as the recipe's `init` block.
+- `pack MODEL --out DIR [--precision float32|float16|bfloat16]`: writes a model with
+  ternary experts for running (`X6`). `DIR` must be new or empty.
 
 - `train RECIPE --data DIR... [--eval DIR...] --out DIR [--checkpoint NAME=DIR]... [--tokenizer FILE] [--backend auto|llamafactory|reference] [--device auto|cpu|cuda] [--resume]`:
   §11 for every stage of the recipe (a YAML file, or JSON if it ends in `.json`). Each
@@ -257,7 +288,9 @@ public, so provenance can be traced end to end.
 - `P2` The checkpoint MUST be pinned by an immutable revision (40-hex commit). Branch and
   tag names (`main`, `v1`) are rejected.
 - `P3` The recipe's tokenizer hash MUST equal the checkpoint's. Adding tokens is allowed
-  only through an explicit, append-only `tokenizer_extension`.
+  only through an explicit, append-only `tokenizer_extension`. The checkpoint MUST have
+  room for every token of the tokenizer (`vocab_mismatch`); it MAY have room for more,
+  as released models often do.
 - `P4` A `base` recipe MUST NOT carry a blueprint: the architecture comes from the
   checkpoint. It MAY pin `architecture_sha256`; a mismatch is an error (`P6`).
 - `P5` The pinned revision MUST be the revision actually resolved at preflight.
@@ -289,7 +322,7 @@ public, so provenance can be traced end to end.
 
 ### 3.2 `scratch`
 
-Initialise a new dense or MoE model.
+Initialise a new dense, MoE or MatMul-free (§3.4) model.
 
 - `P10` Blueprint, tokenizer hash, seed and schedule are all REQUIRED. A `scratch` recipe
   MUST NOT name a checkpoint.
@@ -309,6 +342,133 @@ Initialise a new dense or MoE model.
 - `P18` A field the spec describes but the tool does not implement is rejected by name
   (`unsupported_feature`). Today: `tokenizer_extension`.
 - Preflight collects **all** problems and reports them together, each with a stable code.
+
+### 3.4 MatMul-free models
+
+The model of Zhu et al., "Scalable MatMul-free Language Modeling" (2024), as its authors
+released it (`ridgerchu/matmulfreellm`, Apache-2.0; `model_type: hgrn_bit`). It is a
+family of its own: `matmulfree`.
+
+- `Q1` **The model.** Every linear layer, the output layer included, has no bias,
+  normalises its input (RMS), rounds it to 8 bits (scaled so the largest value of a
+  position is 127, halves rounded away from zero) and computes with ternary weights: each
+  weight divided by the layer's mean absolute weight, rounded and limited to -1, 0 or 1,
+  times that mean. The stored weights are full precision; gradients pass through the
+  rounding unchanged. A block is a recurrent unit and a gated MLP, each added to its
+  input. The unit computes a forget gate `f` (with a learned lower bound in every layer
+  but the first) and an input `silu(i) * (1 - f)`, and its state is
+  `h[t] = f[t] * h[t-1] + i[t]`, so a token is predicted from the tokens before it only
+  and a text can be read on from a saved state. From a blueprint: `d_model` is the width,
+  `n_layers` the depth, `max_seq_len` the longest text; `n_heads` is recorded and not
+  used; the MLP's width is `params.intermediate_size`, or two thirds of
+  `params.hidden_ratio` (default 4) times the width, rounded up to a multiple of 256. A
+  checkpoint is of this family when its `config.json` says `model_type: hgrn_bit` (`P9`).
+  Parameter names and configuration are those of the released models, so those load here
+  and a model trained here loads in their package. Not supported, and refused
+  (`unsupported_stage`): a configuration with `use_short_conv`, an `expand_ratio` other
+  than 1, or the output layer tied to the embeddings.
+- `Q2` **`full` only.** A stage on a MatMul-free model with any other method is refused
+  (`unsupported_stage`): an adapter's layers would compute with unrounded weights.
+- `Q3` **Reference backend, `pretrain` and `sft`.** No other backend declares the
+  family, so `dpo`, `kto` and `reward_model` stages, which only LLaMA-Factory runs, have
+  no backend (`B1`). `moe_upcycle` does not convert one (`P19`).
+- `Q4` **Whose code runs it.** Two implementations compute the same model from the same
+  checkpoint: this project's (PyTorch alone, any device) and the authors' `mmfreelm`
+  (kernels written in Triton; a CUDA GPU only). The stage parameter `matmulfree_kernels`
+  chooses: `auto` (default) uses `mmfreelm` if it is installed, the run is on a CUDA GPU
+  and a trial training step of a small model with it succeeds, and this project's
+  otherwise; `llmframework` always uses this project's; `mmfreelm` requires theirs, and
+  the stage is refused if it cannot be used (`backend_unavailable`, with the reason). Any
+  other value is `invalid_param`. The rendered configuration records the choice
+  (`model.kernels`) and, when `auto` did not choose `mmfreelm`, why (`model.kernels_note`).
+  The loss is this project's with either. `install.py` installs `mmfreelm` from its
+  repository at a fixed commit, after PyTorch: always on Linux; on Windows only where
+  PyTorch can use a GPU that Triton for Windows supports, with the `triton-windows`
+  release that matches the installed PyTorch. Where it is not installed, or the
+  installation of it fails, the script says why and the installation as a whole still
+  succeeds (`W5`): no command needs it. `--no-mmfreelm` leaves it out.
+- `Q5` **`recipe --matmulfree`**, with `--tokenizer`, writes a blueprint of this family
+  with `n_heads: 1` and a peak learning rate of 4e-3 (the authors' for their smallest
+  model). With `--checkpoint` the family is the checkpoint's, and the option is refused.
+  Every stage is `full` whatever `--method` says; a later stage's learning rate is 4e-4,
+  which is this project's choice and not a published one. `--moe`, and data that would
+  make a `dpo` or `kto` stage, are refused with it.
+- The estimate and the calibration benchmark (§4) model a transformer and have not been
+  checked for this family.
+
+### 3.5 Ternary experts
+
+The layer of Wang et al., "MoTE: Mixture of Ternary Experts for Memory-efficient Large
+Multimodal Models" (2025), added to a dense checkpoint by the `ternary_experts`
+transform. The result is of the `moe` family.
+
+- `X1` **The layer.** Every layer's MLP is kept and every token goes through it. Beside
+  it are a router (a linear layer without bias, full precision, reading the MLP's input)
+  and `experts` experts, each a gated MLP of the layer's MLP's shape and activation
+  (`down(act(gate(x)) * up(x))`) whose three matrices are computed with as ternary
+  weights (each weight divided by the matrix's mean absolute weight, rounded and limited
+  to -1, 0 or 1, times that mean) on inputs rounded to 8 bits (scaled so the largest
+  value of a position is 127), without bias. The stored weights are full precision
+  (32 bits, as are the router's, whatever precision the model beside them is in: the
+  layer widens what it reads and narrows what it adds);
+  gradients pass through the rounding unchanged. A token's `top_k` highest-scoring
+  experts are used, each weighted by its share of the softmax over all the experts:
+  `out = mlp(x) + sum of p[i] * expert[i](x)`. Attention, norms and embeddings are
+  untouched. The loss trained on is the language loss plus `router_aux_loss_coef` times
+  a balance term: per layer, experts × the sum over experts of (share of real tokens
+  sent to it) × (mean router weight for it), averaged over layers; 1.0 is an even load.
+  `eval_loss` is the language loss alone (§12.1).
+- `X2` **The transform.** `{kind: ternary_experts, experts: N, acknowledge:
+  architecture-change}`, with `top_k` (default 1, at most `experts`), `init` (`copy` or
+  `zero`, default `copy`) and `router_aux_loss_coef` (default 0.01); `experts` is 2 or
+  more. Anything else in it is `unknown_param`, a value that cannot be used
+  `invalid_param`. With `copy` each expert starts as a copy of its layer's MLP. With
+  `zero` its output matrix is then set to zero, and the converted model MUST compute what
+  the dense one did: the largest difference between their outputs on tokens drawn from
+  the seed, relative to the size of the outputs, is at most 1e-4, checked every time the
+  model is built and before any training (`upcycle_mismatch`). The routers' starting
+  weights come from the seed (`P10`); when training of a converted model starts, each
+  router's weights are made orthogonal to the mean of what it reads over the stage's
+  first 4 batches (fewer if the stage is shorter), so that it starts from how tokens
+  differ and not from what they share (left alone, how evenly a new router spreads its
+  tokens is luck of the seed, and `S4` would stop the run at its first step). The transform is applied once, to the recipe's
+  checkpoint: a later stage starts from a model that has the experts.
+- `X3` **Which checkpoints.** A dense one (`P9`: any other is `architecture_mismatch`)
+  of an architecture whose layers have a gated MLP without biases: `llama`, `mistral`,
+  `ministral`, `qwen2`, `qwen3`, `gemma`, `gemma2`, `gemma3_text`, `olmo`, `olmo2`,
+  `olmo3`, `smollm3`, `granite`, `helium`, `stablelm`, `cohere`, `cohere2`, `exaone4`,
+  `doge`, `hunyuan_v1_dense`. Any other is refused by name (`unsupported_transform`). A
+  recipe with both `moe_upcycle` and `ternary_experts` is refused
+  (`conflicting_transforms`). Being a mixture of experts, the model needs
+  `min_router_entropy` (`S6`), its expert load is reported at every step, and
+  evaluation reports `router_entropy`.
+- `X4` **Training.** Reference backend, `pretrain` and `sft`, `full` only: another
+  method is `unsupported_stage`. The stage parameter `trainable` is `all` (default) or
+  `experts`; `experts` trains the routers and the experts and freezes every weight the
+  dense model had. On a model without ternary experts `trainable: experts` is
+  `unsupported_stage`; any other value is `invalid_param`. The rendered configuration
+  records what was added (`model.ternary_experts`) and what was trained (`model.trainable`).
+- `X5` **`recipe --ternary-experts N`**, with `--checkpoint` of a dense model, writes
+  the transform with `top_k: 1` and `init: copy`, a seed, `min_router_entropy` and a
+  `router_entropy` gate on the first stage, and every stage as `full` with
+  `trainable: experts` and a learning rate of 1e-4 (the one reported for the paper's
+  experts; not tuned here). It is refused with `--tokenizer`, with `--moe`, for a
+  checkpoint that is not dense, and with data that would make a `dpo` or `kto` stage.
+- `X6` **Packed, for running.** `pack` writes a model in which each expert matrix is
+  stored as its ternary values, two bits each and four to a byte, and one scale;
+  everything else is stored as it is, or in `--precision`. A packed model computes from
+  those values, rebuilding a matrix only while it is used, and MUST compute what the
+  model it was packed from computes (to floating-point rounding when the precision is
+  unchanged). A packed model is in one precision throughout: the one given, or else the
+  one its own weights (not its experts') are stored in; an expert's input is rounded to
+  8 bits in 32-bit arithmetic whatever that precision is. It cannot be trained: a stage that starts from one is `unsupported_stage`.
+  The command reports what the stored weights of the experts and of the rest take
+  before and after, reads the trained weights one at a time (so it needs the memory of
+  the packed model, not of the trained one), loads the packed model before it reports
+  success, and never writes into a folder that holds something.
+- A model with ternary experts, packed or not, has `model_type: ternary_experts`, with
+  the dense model's whole configuration under `base`. It is loaded by this project's
+  code (`backends.ternary_experts.load_model`), not by `transformers` alone.
 
 ## 4. Sizing and resource estimation
 
@@ -878,7 +1038,9 @@ on the held-out set that belongs to its data.
 Plain `transformers` + PEFT, on one device, in float32. It exists to exercise the whole
 pipeline on a tiny model in CI and to be the simplest correct example of the contract.
 
-- Runs `pretrain` and `sft` stages on dense and MoE models, with full training or LoRA. It
+- Runs `pretrain` and `sft` stages on dense and MoE models, with full training or LoRA,
+  and on MatMul-free models with full training (§3.4). It adds ternary experts to a
+  dense checkpoint and trains them (§3.5). It
   does not declare QLoRA, `depth_upscale`, the other stage kinds or multiple devices.
 - `moe_upcycle` (`P19`): converts `llama` and `mistral` checkpoints, whose layers a
   Mixtral model shares, so every weight carries over by name and only the MLPs are
@@ -894,8 +1056,20 @@ pipeline on a tiny model in CI and to be the simplest correct example of the con
   loads the previous stage's export the same way, so LoRA can follow full training.
 - A tokenizer is identified by the SHA-256 of its `tokenizer.json`.
 - A local checkpoint's revision is the first 40 hex characters of the content hash of its
-  directory, so any edit is a different revision (`P2`, `P5`). Its licence is read from
-  the model card's front matter; none means `UNKNOWN`, which no allow-list accepts (`P7`).
+  directory, so any edit is a different revision (`P2`, `P5`). Files in a folder whose
+  name starts with a dot (a download tool's `.cache`, a `.git`) are not part of it. Its
+  licence is read from the model card's front matter: `license: other` with a
+  `license_name` is `LicenseRef-<name>`; none means `UNKNOWN`, which no allow-list
+  accepts (`P7`).
+- Precision: with `full`, a checkpoint's weights are widened to 32 bits before they are
+  trained (a step is too small to survive in the 16 bits most released checkpoints are
+  stored in), and the result is written in 32. Weights that stay frozen keep the
+  precision they are stored in: the base under LoRA, and everything but the routers and
+  experts with `trainable: experts` (§3.5). The stage parameter `autocast` (`off`,
+  default, or `bf16`) makes the forward pass of a training step compute in 16 bits where
+  that is safe; weights, gradients and optimizer state are unchanged by it, a router's
+  choice of expert is never computed in less than 32 bits, and evaluation does not use
+  it. It is in the rendered configuration only when it is on.
 - Nothing is downloaded unless the backend is created with `hub=True`. Then a checkpoint
   that is not local is fetched from the Hugging Face Hub at the pinned commit.
 - `B11` Only installed code runs. `transformers` can replace layers of a loaded model with

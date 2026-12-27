@@ -4,12 +4,17 @@
     python install.py --older-gpu     with a PyTorch that still runs on GTX 10-series and earlier cards
     python install.py --torch "..."   with the PyTorch you name, written as pip would be given it
     python install.py --check         only check; install nothing
+    python install.py --no-mmfreelm   without the GPU kernels for MatMul-free models
 
 Run it once, with the Python you will use, from anywhere. It installs into that Python:
 this project; the training engine (LLaMA-Factory) with PyTorch, transformers and PEFT;
 the readers for PDF and Excel files; PyYAML for recipes; and the test tools. In a bare
 Linux container it also installs a C compiler, which PyTorch uses on a GPU. That is a
 download of about 2 GB, shown as it goes.
+
+Last, where they can run, it installs the GPU kernels that train a MatMul-free model
+faster (mmfreelm, from its repository, and on Windows the Triton it needs). Nothing
+depends on them: without them such a model is trained by this project's own code.
 
 It ends by checking each part and whether PyTorch can use a GPU, and exits with 0 only if
 every command can run. After that a command is `python -m llmframework <command>`.
@@ -43,7 +48,24 @@ PARTS = (
     ("openpyxl", "openpyxl", "openpyxl", "converting .xlsx files", True),
     ("xlrd", "xlrd", "xlrd", "converting .xls files", True),
     ("bitsandbytes", "bitsandbytes", "bitsandbytes", "QLoRA (not available on every platform)", False),
+    ("mmfreelm", "mmfreelm", "mmfreelm", "training a MatMul-free model faster on a GPU (it trains without it)", False),
 )
+# The GPU kernels of the MatMul-free model's authors (Apache-2.0). Not on PyPI, so it is
+# installed from its repository, at the commit this project was written against.
+MMFREELM = "git+https://github.com/ridgerchu/matmulfreellm@8222c153636c04bc322f1c99d927ff4499c40a06"
+# The Triton minor version that the Windows build of Triton names for each PyTorch 2.x.
+TRITON_WINDOWS = {4: 1, 5: 1, 6: 2, 7: 3, 8: 4, 9: 5, 10: 6}
+
+# What the kernels need to know of the machine, asked of the Python being installed into.
+_GPU = """
+import json
+try:
+    import torch
+    print(json.dumps({"torch": torch.__version__,
+                      "capability": list(torch.cuda.get_device_capability(0)) if torch.cuda.is_available() else None}))
+except Exception:
+    print(json.dumps({"torch": None, "capability": None}))
+"""
 
 # Run by the Python being checked, in a new process, so that what was just installed is
 # seen, and a library that cannot be loaded (a blocked DLL, say) is an answer, not a crash.
@@ -90,13 +112,70 @@ def setup_steps(python: str, source: Path, *, torch: str | None, compiler: bool,
     return steps
 
 
+def kernel_steps(python: str, platform: str, torch: str | None, capability: list[int] | None,
+                 git: bool) -> tuple[list[list[str]], str | None]:  # fmt: skip
+    """The commands that install mmfreelm, or why it is not installed here.
+
+    Its kernels are written in Triton and run on a CUDA GPU only. On Linux PyTorch
+    brings Triton, so mmfreelm is always installed and is simply not used on a machine
+    it cannot run on. On Windows Triton is a separate build (triton-windows) that supports
+    RTX 30-series cards and newer, and RTX 20-series and GTX 16-series ones up to its
+    version 3.2 only, so there it is installed only when such a card is found."""
+    if not git:
+        return [], "git was not found, and it is installed from its repository"
+    steps: list[list[str]] = []
+    if platform == "win32":
+        if capability is None:
+            return [], "PyTorch cannot use a GPU here, and its kernels run only on one"
+        if tuple(capability) < (7, 5):
+            return [], "its kernels are written in Triton, which does not support a GTX 10-series card or older"
+        try:
+            minor = int((torch or "").split(".")[1])
+        except (IndexError, ValueError):
+            return [], "the version of PyTorch could not be read"
+        if minor < 4:
+            return [], "Triton for Windows needs PyTorch 2.4 or newer"
+        # Past the end of the table its rule is carried on (one Triton minor a PyTorch minor).
+        triton = TRITON_WINDOWS.get(minor, minor - 4)
+        if tuple(capability) < (8, 0) and triton > 2:
+            return [], ("its kernels are written in Triton, which on Windows supports an RTX 20-series or GTX 16-series "
+                        "card only with PyTorch 2.6 or older")  # fmt: skip
+        steps.append([python, "-m", "pip", "install", "-U", f"triton-windows>=3.{triton},<3.{triton + 1}"])
+    elif not platform.startswith("linux"):
+        return [], "its kernels need Linux or Windows with an NVIDIA GPU"
+    # Its setup script imports PyTorch, so it is built in this environment, not an empty one.
+    steps.append([python, "-m", "pip", "install", "einops", "setuptools", "wheel"])
+    steps.append([python, "-m", "pip", "install", "--no-build-isolation", "--no-deps", MMFREELM])
+    return steps, None
+
+
+def install_kernels() -> None:
+    """Install mmfreelm where it can run. Never fatal: a MatMul-free model trains without it."""
+    try:
+        asked = subprocess.run([sys.executable, "-P", "-c", _GPU], capture_output=True, text=True)
+        machine = json.loads(asked.stdout.strip().splitlines()[-1])
+    except (OSError, IndexError, ValueError):
+        machine = {"torch": None, "capability": None}
+    steps, why = kernel_steps(sys.executable, sys.platform, machine["torch"], machine["capability"], shutil.which("git") is not None)
+    if why is None:
+        print("\nInstalling the GPU kernels for MatMul-free models (mmfreelm).", flush=True)
+        for step in steps:
+            print("\n> " + " ".join(step), flush=True)
+            if subprocess.call(step) != 0:
+                why = "the command above failed"
+                break
+    if why is not None:
+        print(f"\nThe GPU kernels for MatMul-free models (mmfreelm) were not installed: {why}.\n"
+              f"Nothing else needs them: such a model is then trained by this project's own code, more slowly.", flush=True)  # fmt: skip
+
+
 def _needs_compiler() -> bool:
     """In a bare Linux container: no C compiler, and the means to install one."""
     return (sys.platform.startswith("linux") and shutil.which("gcc") is None and shutil.which("apt-get") is not None
             and getattr(os, "geteuid", lambda: 1)() == 0)  # fmt: skip
 
 
-def install(torch: str | None) -> bool:
+def install(torch: str | None, kernels: bool = True) -> bool:
     source, editable = HERE, True
     if not os.access(HERE, os.W_OK):  # mounted read-only: pip builds in the folder it installs from
         source, editable = Path(tempfile.mkdtemp(prefix="llmframework-")) / "llmframework", False
@@ -107,6 +186,8 @@ def install(torch: str | None) -> bool:
         if subprocess.call(step) != 0:
             print("\nThe command above failed, so the installation is not complete.", flush=True)
             return False
+    if kernels:
+        install_kernels()
     return True
 
 
@@ -158,7 +239,7 @@ def report(state: dict, compiler: bool, linux: bool) -> tuple[str, bool]:
     if missing:
         lines.append(f"Not ready: {', '.join(missing)} missing. Run `python install.py` again and read what pip prints.")
     else:
-        lines.append("Ready. Commands are typed as:  python -m llmframework <command>   (convert, recipe, train, describe)")
+        lines.append("Ready. Commands are typed as:  python -m llmframework <command>   (convert, recipe, train, pack, describe)")
     return "\n".join(lines), not missing
 
 
@@ -167,19 +248,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"llmframework needs Python 3.11 or newer; this is {sys.version.split()[0]}.")
         return 2
     arguments = list(sys.argv[1:] if argv is None else argv)
-    torch, check_only = None, False
+    torch, check_only, kernels = None, False, True
     while arguments:
         option = arguments.pop(0)
         if option == "--older-gpu":
             torch = OLDER_GPU
         elif option == "--check":
             check_only = True
+        elif option == "--no-mmfreelm":
+            kernels = False
         elif option == "--torch" and arguments:
             torch = arguments.pop(0)
         else:
             print(__doc__)
             return 0 if option in ("-h", "--help") else 2
-    if not check_only and not install(torch):
+    if not check_only and not install(torch, kernels):
         return 1
     text, ready = report(probe(), shutil.which("gcc") is not None or shutil.which("cc") is not None, sys.platform.startswith("linux"))
     print(text)

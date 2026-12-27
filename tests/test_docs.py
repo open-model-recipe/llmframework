@@ -65,9 +65,10 @@ def test_links_inside_the_readme_lead_to_a_heading():
 
 ROOT = Path(__file__).parent.parent
 WALKTHROUGHS = (ROOT / "docs" / "WALKTHROUGHS.md").read_text(encoding="utf-8")
-SECTIONS = dict(re.findall(r"^## (\d)\. .*?\n(.*?)(?=^## )", WALKTHROUGHS, re.MULTILINE | re.DOTALL))
+SECTIONS = dict(re.findall(r"^## (\d+)\. .*?\n(.*?)(?=^## )", WALKTHROUGHS, re.MULTILINE | re.DOTALL))
 CAPABILITIES = {
-    "reference": frozenset({"base", "scratch", "dense", "moe", "moe_upcycle", "full", "lora", "pretrain", "sft"}),
+    "reference": frozenset({"base", "scratch", "dense", "moe", "matmulfree", "moe_upcycle", "ternary_experts", "full", "lora",
+                            "pretrain", "sft"}),
     "llamafactory": frozenset({"base", "scratch", "dense", "full", "lora", "qlora", "pretrain", "sft", "dpo", "kto",
                                "reward_model"}),
 }  # fmt: skip
@@ -90,15 +91,16 @@ def commands(text: str) -> list[list[str]]:
 
 
 def test_there_is_a_walkthrough_for_each_way_of_training():
-    assert sorted(SECTIONS) == list("12345678")
-    assert len(recipes(WALKTHROUGHS)) == 7, "every walkthrough but the one-line change has a complete recipe"
+    assert sorted(SECTIONS, key=int) == [str(number) for number in range(1, 11)]
+    assert len(recipes(WALKTHROUGHS)) == 9, "every walkthrough but the one-line change has a complete recipe"
 
 
 @pytest.mark.parametrize("number", sorted(SECTIONS))
 def test_every_command_of_a_walkthrough_is_one_the_tool_has(number):
     for command in commands(SECTIONS[number]):
         parser().parse_args(command)
-    assert number == "2" or [command[0] for command in commands(SECTIONS[number])][-1] == "train"
+    typed = [command[0] for command in commands(SECTIONS[number])]
+    assert number == "2" or typed[-1] == "train" or typed[-2:] == ["train", "pack"], "a walkthrough ends with a trained model"
 
 
 @pytest.mark.parametrize("number", [number for number in sorted(SECTIONS) if number not in "26"])
@@ -132,11 +134,13 @@ def test_the_recipe_a_walkthrough_shows_is_the_one_its_recipe_command_writes(num
     assert len(typed.data) == len(shown["stages"])
     data = [template.DataFolder(Path(folder), str(index) * 64, kinds[stage["kind"]], 4000, ("MIT",))
             for index, (folder, stage) in enumerate(zip(typed.data, shown["stages"]))]  # fmt: skip
-    checkpoint = CheckpointInfo("my-org/base-model", "1" * 40, "2" * 64, 32000, "dense", "3" * 64, "apache-2.0", 4096)
+    named = typed.checkpoint.split("=", 1)[0] if typed.checkpoint else "my-org/base-model"
+    checkpoint = CheckpointInfo(named, "1" * 40, "2" * 64, 32000, "dense", "3" * 64, "apache-2.0", 4096)
     written = template.build(
         data, checkpoint=checkpoint if typed.checkpoint else None, tokenizer=None if typed.checkpoint else TokenizerInfo("4" * 64, 32000),
         name=typed.name, method=typed.method, max_seq_len=typed.max_seq_len, batch_size=typed.batch_size,
         max_gpu_hours=typed.max_gpu_hours, moe=typed.moe, d_model=typed.d_model, n_layers=typed.n_layers, n_heads=typed.n_heads,
+        matmulfree=typed.matmulfree, ternary_experts=typed.ternary_experts,
     )  # fmt: skip
 
     def comparable(document):

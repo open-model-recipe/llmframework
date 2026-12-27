@@ -48,13 +48,18 @@ from llmframework.stages import start_of, validate_curriculum, validate_stage
 
 SPEC_VERSION = 1
 MODES = ("base", "scratch")
-TRANSFORMS = frozenset({"moe_upcycle", "depth_upscale"})
+TRANSFORMS = frozenset({"moe_upcycle", "ternary_experts", "depth_upscale"})
+# Transforms that give a dense checkpoint a router and experts: the result is a mixture of experts.
+ROUTED_TRANSFORMS = frozenset({"moe_upcycle", "ternary_experts"})
 ACKNOWLEDGEMENT = "architecture-change"
 ON_NAN = frozenset({"rollback", "abort"})
 
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _BLUEPRINT_SIZES = ("vocab_size", "d_model", "n_layers", "n_heads", "max_seq_len")
+# The kinds of model a blueprint can ask for (§3.2): a transformer, a transformer whose
+# MLPs are mixtures of experts, and a MatMul-free model (ternary weights, no attention).
+FAMILIES = ("dense", "moe", "matmulfree")
 
 # Every field a recipe may contain (P17). ``params`` is the one free-form field: a mapping
 # handed to the backend untouched. ``schedule`` and the parameters of a transform are
@@ -96,7 +101,7 @@ class CheckpointInfo:
     revision: str  # the commit actually resolved
     tokenizer_sha256: str
     vocab_size: int
-    family: str  # "dense" | "moe"
+    family: str  # "dense" | "moe" | "matmulfree"
     architecture_sha256: str
     license: str
     max_positions: int
@@ -238,7 +243,7 @@ def parse_recipe(doc: Mapping[str, Any]) -> Recipe:
     Raises ``ValidationError`` carrying every problem found. Codes: ``unknown_mode``,
     ``ambiguous_init``, ``missing_checkpoint``, ``unpinned_revision``, ``missing_blueprint``,
     ``missing_tokenizer``, ``missing_seed``, ``missing_schedule``, ``missing_moe_config``,
-    ``context_exceeds_blueprint``, ``transform_not_acknowledged``, ``missing_budget``,
+    ``context_exceeds_blueprint``, ``transform_not_acknowledged``, ``conflicting_transforms``, ``missing_budget``,
     ``missing_abort_policy``, ``unpinned_manifest``.
 
     Also: ``not_a_mapping``, ``unsupported_spec``, ``missing_name``, ``invalid_blueprint``,
@@ -312,6 +317,11 @@ def parse_recipe(doc: Mapping[str, Any]) -> Recipe:
             if transform.get("acknowledge") != ACKNOWLEDGEMENT:  # P8
                 problem("transform_not_acknowledged",
                         f"transform #{index + 1} ({kind}) needs `acknowledge: {ACKNOWLEDGEMENT}`")  # fmt: skip
+        routed = [_mapping(transform).get("kind") for transform in (transforms if isinstance(transforms, (list, tuple)) else [transforms])
+                  if _mapping(transform).get("kind") in ROUTED_TRANSFORMS]  # fmt: skip
+        if len(routed) > 1:
+            problem("conflicting_transforms",
+                    f"{' and '.join(routed)} each turn the checkpoint into a mixture of experts: a recipe has one of them")  # fmt: skip
 
     if mode == "scratch":
         for field in ("checkpoint", "revision", "transforms"):  # P10
@@ -327,7 +337,7 @@ def parse_recipe(doc: Mapping[str, Any]) -> Recipe:
         else:
             family = blueprint.get("family")
             bad = [f for f in _BLUEPRINT_SIZES if not _positive_int(blueprint.get(f))]
-            if family not in ("dense", "moe"):
+            if family not in FAMILIES:
                 bad.insert(0, "family")
             if bad:
                 problem("invalid_blueprint", f"blueprint fields missing or invalid: {', '.join(bad)}")
@@ -449,19 +459,20 @@ def preflight(recipe: Recipe, *, tokenizer: TokenizerInfo, checkpoint: Checkpoin
             problems.append(("tokenizer_mismatch",
                              f"the checkpoint was trained with tokenizer {checkpoint.tokenizer_sha256[:12]}…, "
                              f"the recipe pins {pinned_tokenizer[:12]}…"))  # fmt: skip
-        if checkpoint.vocab_size != tokenizer.vocab_size:
+        # A released model often has room for more tokens than its tokenizer uses; fewer is an error.
+        if tokenizer.vocab_size > checkpoint.vocab_size:
             problems.append(("vocab_mismatch",
-                             f"the checkpoint has {checkpoint.vocab_size} tokens, "
-                             f"the tokenizer {tokenizer.vocab_size}"))  # fmt: skip
+                             f"the checkpoint has room for {checkpoint.vocab_size} tokens, "
+                             f"the tokenizer has {tokenizer.vocab_size}"))  # fmt: skip
         pin = init.get("architecture_sha256")
         if pin is not None and pin != checkpoint.architecture_sha256:  # P6
             problems.append(("architecture_mismatch",
                              f"the checkpoint's architecture hashes to {checkpoint.architecture_sha256[:12]}…, "
                              f"pinned {pin[:12]}…"))  # fmt: skip
         for transform in init.get("transforms") or ():
-            if transform.get("kind") == "moe_upcycle" and checkpoint.family != "dense":  # P9
+            if transform.get("kind") in ROUTED_TRANSFORMS and checkpoint.family != "dense":  # P9
                 problems.append(("architecture_mismatch",
-                                 f"moe_upcycle needs a dense checkpoint; this one is {checkpoint.family}"))  # fmt: skip
+                                 f"{transform['kind']} needs a dense checkpoint; this one is {checkpoint.family}"))  # fmt: skip
         policy = recipe.license_policy
         try:
             checkpoint_license = canonical_license(checkpoint.license)

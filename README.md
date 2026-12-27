@@ -28,12 +28,27 @@ What works today, and where it has been run:
   (`transformers` + PEFT) does full training and LoRA, on dense and mixture-of-experts
   (MoE) models, and can convert a dense Llama or Mistral checkpoint to MoE. The
   LLaMA-Factory backend adds QLoRA, DPO, KTO and reward models.
+- **MatMul-free models** (ternary weights, no attention) as a third kind of model beside
+  dense and MoE: trained from scratch or from a released checkpoint, by this project's own
+  code anywhere, and by their authors' GPU kernels where those run.
+- **Ternary experts**: an existing model keeps everything it has in full precision and
+  gains routed experts with ternary weights, which alone are trained. A `pack` command
+  then writes the model for running, with each expert an eighth of its 16-bit size.
 
 Not there yet: a command for estimating (it is run from Python), training on more than one
 GPU, and PPO.
 
 What has not been tried: every run so far has been a test run, with a test-sized model on
-one device. MoE has run on a CPU only. The converters for collections have been run on
+one device. MoE has run on a CPU only. MatMul-free models have been trained on a CPU
+only, by this project's own code: their authors' GPU kernels have not been run here, on
+Linux or on Windows, and no released checkpoint has been loaded yet
+([`scripts/matmulfree_check.py`](scripts/matmulfree_check.py) checks both). Ternary experts
+have been added to small models with random weights only, on a CPU: no released
+checkpoint has been given them (one laid out like a release has: 16-bit weights, tied
+embeddings, a licence named in its card), nothing says yet how good the result is, and no
+GPU memory has been measured
+([`scripts/ternary_experts_check.py`](scripts/ternary_experts_check.py) measures it).
+The converters for collections have been run on
 small samples made for the tests, not yet on a whole Stack Overflow dump or a whole
 Gutenberg library. `install.py` has set up a fresh Python on Windows; the container image,
 which it also builds, has not been built yet.
@@ -70,7 +85,7 @@ Installed with this Python:
   ...
 GPU: NVIDIA GeForce GTX 1080 Ti. PyTorch can train on it.
 
-Ready. Commands are typed as:  python -m llmframework <command>   (convert, recipe, train, describe)
+Ready. Commands are typed as:  python -m llmframework <command>   (convert, recipe, train, pack, describe)
 ```
 
 | Option | Use it when |
@@ -78,6 +93,15 @@ Ready. Commands are typed as:  python -m llmframework <command>   (convert, reci
 | `--older-gpu` | The card is a GTX 10-series or earlier, which current PyTorch no longer supports |
 | `--torch "..."` | The check says PyTorch cannot use your GPU: give the build [pytorch.org](https://pytorch.org/get-started/locally/) names for your card, as you would give it to `pip`. On Windows `pip` installs a build with no GPU support unless told otherwise |
 | `--check` | You only want the check, with nothing installed |
+| `--no-mmfreelm` | You do not want the GPU kernels for MatMul-free models (below) |
+
+Last, it installs the GPU kernels that train a [MatMul-free model](#matmul-free-models)
+faster: the `mmfreelm` package of the model's authors, from its repository (which needs
+`git`), and on Windows the Triton build it needs. They run on Linux with an NVIDIA GPU,
+and on Windows with an RTX 30-series card or newer (an RTX 20-series one only with
+PyTorch 2.6 or older); nowhere on a GTX 10-series card. Where they cannot run they are not
+installed, the script says why, and nothing else is affected: such a model is then trained
+by this project's own code.
 
 One thing `pip` cannot install: the [7-Zip](https://www.7-zip.org) program, which is needed
 only to read `.7z` archives, such as a Stack Exchange data dump. The check says whether it
@@ -235,12 +259,15 @@ The choices that are yours are options of the command:
 | `--name` | the model's name with `-tuned` | The recipe's name, and the run's folder |
 | `--tokenizer FILE` | | In place of `--checkpoint`: train a new model from scratch, with that tokenizer. `--d-model`, `--n-layers` and `--n-heads` are its size |
 | `--moe N` | | A mixture-of-experts model with N experts: a new one, or the checkpoint converted to one |
+| `--matmulfree` | | With `--tokenizer`: the new model is a [MatMul-free model](#matmul-free-models). Every stage is then `full`, whatever `--method` says |
+| `--ternary-experts N` | | With `--checkpoint`: add N [ternary experts](#ternary-experts) beside every layer's MLP, and train them alone |
 | `--out` | `recipe.yaml` | The file to write. An existing file is never written over |
 
 Everything else is in the file, which is an ordinary recipe: edit it freely
 ([Recipes in detail](#recipes-in-detail)). The model's own licence is read from its model
-card (the `license:` line at the top of the `README.md` in its folder); the command says so
-if there is none. To see a model's values without writing a recipe, use the `describe`
+card (the `license:` line at the top of the `README.md` in its folder; a card that says
+`license: other` and names it in `license_name` is read as `LicenseRef-<that name>`); the
+command says so if there is none. To see a model's values without writing a recipe, use the `describe`
 command.
 
 ### 3. Train
@@ -285,7 +312,7 @@ last checkpoint with the same data order. A folder that already holds a run is n
 written over. `python -m llmframework train --help` lists every option.
 
 **Which backend trains a stage** is chosen for you. With a GPU: LLaMA-Factory, except for
-training from scratch and MoE models, which the reference backend does. Without a GPU the
+training from scratch, MoE models and MatMul-free models, which the reference backend does. Without a GPU the
 run can only be a small one, so the reference backend is used where it can be; a stage
 only LLaMA-Factory can run (`qlora`, `dpo`, `kto`, `reward_model`) then needs
 `precision: fp32` in its `params`. `--backend reference` or `--backend llamafactory`
@@ -381,6 +408,8 @@ through this tool yet.
 | PPO | no | no |
 | Training from scratch | yes: the first stage is `full` | no; it can run the later stages |
 | MoE models, and converting to MoE | yes: the first stage after converting is `full` | no |
+| MatMul-free models | yes: `pretrain` and `sft`, with `full` only | no |
+| Ternary experts added to a model | yes: `pretrain` and `sft`, with `full` (the experts alone, or everything) | no |
 
 Different stages of one recipe can use different backends. On the real LLaMA-Factory
 engine these have been run: `sft` with all three methods, `pretrain` with `lora`, `dpo` and
@@ -394,6 +423,9 @@ Other rules a recipe is checked against before it runs:
 - The context length (`max_seq_len`) never shrinks from a stage to the one after it, and
   grows by at most four times.
 - An MoE model needs `min_router_entropy` in its guardrail.
+- A MatMul-free model is trained with `full` at every stage, and cannot be converted to MoE.
+- A model with ternary experts is trained with `full`; `trainable: experts` in a stage's
+  `params` trains the experts and their routers and leaves the rest as it was.
 
 ### What it costs
 
@@ -430,6 +462,8 @@ Each has a complete walkthrough, commands and recipe, in
 | Conversations, and thumbs-up or thumbs-down ratings | `sft`, then `kto` | 4 |
 | A lot of text, and no model | `pretrain` (`full`) from scratch, then `sft` | 5, 6 for MoE |
 | A dense model you want as MoE | convert it and train with `full`, then `sft` (`lora`) | 7 |
+| A lot of text, and the wish for a MatMul-free model | `pretrain` (`full`) from scratch, then `sft` (`full`) | 9 |
+| A model you want more capacity in, for little extra memory | add ternary experts and train them alone (`full`), then `pack` | 10 |
 | Books, documentation and a Stack Exchange dump | `pretrain`, then `sft`, then `dpo` | 8 |
 
 ## Raw data in detail
@@ -763,6 +797,9 @@ download and works even when the full model would not fit. Without it, `estimate
 hardware)` gives an analytic estimate from a device's rated FLOP/s. Every estimate is a
 range and lists what it assumed.
 
+The estimate and the benchmark are built on a transformer. For a MatMul-free model they
+have not been checked against a measurement, so treat what they say as a rough guide.
+
 ## Recipes in detail
 
 A recipe is a mapping, normally kept as YAML. The `recipe` command writes one
@@ -852,6 +889,216 @@ rolls back, exactly as for a loss spike. Evaluation reports the same measure on 
 held-out set as `router_entropy`, so an exit gate can refuse a model whose experts went
 unused. MoE models are trained by the reference backend only: LLaMA-Factory cannot report
 the load.
+
+### MatMul-free models
+
+A [MatMul-free language model](https://github.com/ridgerchu/matmulfreellm) (Zhu et al.,
+2024) differs from the others in two ways. Every weight it computes with is one of three
+values (-1, 0 or 1, times one scale for the layer), and the numbers passed into each layer
+are rounded to 8 bits, so on hardware built for it a layer needs additions where other
+models need multiplications. And it has no attention: a recurrent unit carries what the
+model has read from one token to the next.
+
+`recipe --matmulfree` writes the recipe for a new one; in the file it is the blueprint's
+family:
+
+```yaml
+init:
+  mode: scratch
+  schedule: {warmup_steps: 500, peak_lr: 4.0e-3, decay: cosine}
+  blueprint:
+    family: matmulfree
+    vocab_size: 32000
+    d_model: 512
+    n_layers: 8
+    n_heads: 1                       # the model has no attention, so nothing uses this
+    max_seq_len: 1024
+```
+
+The models its authors released (`ridger/MMfreeLM-370M`, `-1.3B` and `-2.7B`) are adapted
+with a `base` recipe like any other checkpoint: download one into a folder and give it to
+`recipe --checkpoint`. A model trained here is saved in the same format as theirs.
+
+What is different about training one:
+
+- **`full` at every stage.** While it is trained the model keeps every weight in full
+  precision and rounds it each time it is used. A LoRA adapter would bypass that rounding,
+  so `lora` and `qlora` are refused.
+- **`pretrain` and `sft` only.** `dpo`, `kto` and `reward_model` run on LLaMA-Factory,
+  which cannot load this model.
+- **A much higher learning rate.** A step too small to move a weight past a rounding
+  point changes nothing. `recipe` writes `4.0e-3` for a new model, which is what its
+  authors used for their smallest (they used `2.5e-3` and `1.5e-3` for the larger two).
+  They did not publish settings for adapting a trained model: the `4.0e-4` that `recipe`
+  writes for that is this project's starting point, not a tested value.
+- **No saving while training.** Memory and time are about those of a transformer of the
+  same size, because the full-precision weights are what is trained. The saving the design
+  is made for comes when the finished model runs on software or hardware built for
+  ternary weights, which this project does not provide: a model is exported in full
+  precision.
+
+**Two pieces of code can train it**, and they compute the same model from the same
+checkpoint. This project's own needs PyTorch alone, so it runs on a CPU and on any GPU
+PyTorch can use. The package of the model's authors (`mmfreelm`) has GPU kernels that are
+faster, and that its authors report also need less memory; it runs only on a CUDA GPU
+that Triton supports ([Install](#install) says which). A stage's `matmulfree_kernels`
+parameter chooses:
+
+| `matmulfree_kernels` | What trains the model |
+|---|---|
+| `auto` (the default) | `mmfreelm`, if it is installed, the run is on a CUDA GPU and a trial step with it works; otherwise this project's code |
+| `llmframework` | This project's code, always |
+| `mmfreelm` | `mmfreelm`, and the stage is refused if it cannot be used |
+
+The run's rendered configuration (`<stage>.reference.json`) says which one trained the
+model, and if it was not `mmfreelm`, why. To see what a machine can use before training,
+and how the two compare on it:
+
+```
+python scripts/matmulfree_check.py
+```
+
+With the container image from [Install](#install):
+
+```
+docker run --rm --gpus all --entrypoint python llmframework /opt/llmframework/scripts/matmulfree_check.py
+```
+
+It says which code would train a model here and why, trains a throwaway model of its own
+with each that works, compares what the two compute for the same weights, and times them.
+With `--checkpoint DIR` it also loads a released model from that folder. It downloads
+nothing and prints a JSON report.
+
+### Ternary experts
+
+A way to take the best of two designs. A mixture of experts gives a model more capacity
+without more work a token, but every expert is a full set of weights to hold in memory.
+Ternary weights (-1, 0 or 1, times one scale for the matrix) take two bits each where
+ordinary ones take sixteen. So the experts are made ternary, and nothing else is:
+
+- **The model you start from keeps everything**, in full precision: its attention, its
+  norms, its embeddings, and each layer's MLP, which every token still goes through.
+- **Each layer gains a router and N experts** of its MLP's shape, with ternary weights
+  and 8-bit inputs. A token goes to the one expert its router scores highest (or the
+  `top_k` highest), and what that expert computes is added to the MLP's output.
+
+This is the layer of [MoTE](https://arxiv.org/abs/2506.14435) (Wang et al., 2025), built
+here from the paper's equations. It is not a MatMul-free model: attention and the model's
+own MLPs multiply as they always did.
+
+`recipe --ternary-experts 4` writes the recipe ([walkthrough 10](docs/WALKTHROUGHS.md#10-add-ternary-experts-to-a-model)).
+In the file it is a transform and a stage setting:
+
+```yaml
+init:
+  mode: base
+  checkpoint: my-org/base-model
+  seed: 1
+  transforms:
+    - {kind: ternary_experts, experts: 4, top_k: 1, init: copy, acknowledge: architecture-change}
+abort: {loss_spike_factor: 3.0, on_nan: rollback, min_router_entropy: 0.5}
+stages:
+  - name: sft
+    kind: sft
+    method: full
+    params: {learning_rate: 1.0e-4, trainable: experts}
+```
+
+| Setting | Values | What it does |
+|---|---|---|
+| `experts` | 2 or more | Experts added to every layer. The paper uses 4 |
+| `top_k` | 1 (default) to `experts` | Experts a token is sent to. The paper uses 1: with the model's own MLP that is two MLPs a token |
+| `init` | `copy` (default), `zero` | How the experts start. `copy`: each is a ternary copy of its layer's MLP, as in the paper; the model is then no longer exactly the one you gave it, and training has to settle it. `zero`: the same, with each expert's output silenced, so the model starts as exactly the one you gave it; this is checked before training. The paper did not try `zero` |
+| `router_aux_loss_coef` | 0.01 (default) | The weight of the loss term that keeps the experts evenly used |
+| `trainable` (a stage's `params`) | `all` (default), `experts` | `experts` trains the routers and experts and freezes everything the model had, as the paper does. `recipe` writes it |
+| `autocast` (a stage's `params`) | `off` (default), `bf16` | `bf16`: a training step computes in 16 bits where that is safe, which halves the memory of what it holds while it computes. The weights, their gradients and the optimizer stay in 32 bits. For any model the reference backend trains |
+
+What to know:
+
+- **Which models.** A dense model whose layers have a gated MLP (`gate_proj`, `up_proj`,
+  `down_proj`): Llama, Mistral, Ministral, Qwen2 and Qwen3, Gemma (1 to 3), OLMo (1 to 3),
+  SmolLM3, Granite, Helium, StableLM, Cohere, EXAONE 4, Doge and Hunyuan. Each has been
+  tried here on a small model with random weights; any other is refused by name.
+- **The result is a mixture of experts**, so the recipe needs `min_router_entropy`, the
+  run reports how the routers spread the tokens, and a gate can hold `router_entropy`.
+- **`full` only**, on text and conversations, on the reference backend. LoRA and QLoRA
+  are refused, and `dpo`, `kto` and `reward_model` are not available for it.
+- **Precision.** Weights that are trained are held in 32 bits: an expert's three values
+  are rounded from what training adds up, and a step is too small to survive in 16. The
+  experts and routers always are; the model's own weights stay in the precision their
+  checkpoint stores (usually 16 bits) while they are frozen, and are widened to 32 when
+  they are trained too (`trainable: all`, and `full` on any model).
+- **Memory to train.** 16 bytes for every weight of every expert (the weight, its
+  gradient and two values of the optimizer), on top of the model itself: four experts in
+  every layer of a 3B model are about 160 GB.
+  [Walkthrough 10](docs/WALKTHROUGHS.md#10-add-ternary-experts-to-a-model) has the
+  figures for three sizes of one model. There is no setting yet that gives experts to
+  some layers only.
+- **How the routers start.** A new router's weights are random, and most of what it
+  reads is the same for every token, so left alone it would send nearly everything to one
+  expert and the run would stop at its first steps. When training starts, each router is
+  made to ignore what the tokens of the first four batches share.
+- **The learning rate** `recipe` writes, `1.0e-4`, is the one reported for the paper's
+  experts. It has not been tuned here.
+- **Evidence.** The paper's results are on models that read images as well as text, at
+  0.5B to 3B parameters, and it found the gain over full-precision experts only from
+  about 1.5B up. For a text-only model this is an experiment.
+
+**Packing.** While it is trained, an expert is held in full precision, because that is
+what training changes: a model with experts is larger in training than the one you
+started from. The saving comes when the finished model is packed:
+
+```
+python -m llmframework pack runs/my-model-with-experts/01-sft/export --out packed/my-model-with-experts
+```
+
+| | Bits a weight | Four experts, as a multiple of the layer's own MLP at 16 bits |
+|---|---|---|
+| As trained by the reference backend | 32 | 8 |
+| Full-precision experts, as an ordinary MoE stores them | 16 | 4 |
+| Packed | 2 | 0.5 |
+
+So a packed model with four experts a layer holds its own MLPs and half as much again,
+where a full-precision mixture of four experts holds four times its MLPs. That is the
+arithmetic behind the paper's 6.8 GB against 18.1 GB of expert memory at 3B. `pack`
+prints what your model's weights take before and after. Everything else is kept in the
+precision it is in: 16 bits if the model's own weights were frozen and its checkpoint
+stored them so, 32 if they were trained. `--precision float16` (or `bfloat16`) stores it
+in 16 bits whatever it was.
+
+A packed model computes what the trained model computed: the two bits are the values the
+expert was already computing with. It rebuilds each expert's matrix when the expert is
+used and lets it go again, so what stays in memory is the packed form; that costs some
+time each step, which `scripts/ternary_experts_check.py` measures. It cannot be trained
+further, so keep the model it was packed from.
+
+A model with experts, packed or not, is in this project's own format: it is loaded by
+this project's code, not by `transformers` alone.
+
+```python
+from llmframework.backends import ternary_experts
+
+model = ternary_experts.load_model("packed/my-model-with-experts")
+written = model.base.generate(input_ids, max_new_tokens=50)   # model.base is an ordinary transformers model
+```
+
+To see what this costs on a machine before training anything:
+
+```
+python scripts/ternary_experts_check.py
+```
+
+With the container image from [Install](#install):
+
+```
+docker run --rm --gpus all --entrypoint python llmframework /opt/llmframework/scripts/ternary_experts_check.py
+```
+
+It adds experts to a model of its own with random weights, trains the experts alone and
+then everything (time and peak GPU memory of each), packs the result, and reports what
+the weights take in memory and how closely the packed model agrees with the trained one.
+`--base-precision bfloat16` makes the model one stored in 16 bits, as released models
+are, and `--autocast` trains with `autocast: bf16`.
 
 ## Training with LLaMA-Factory
 

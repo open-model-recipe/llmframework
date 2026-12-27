@@ -33,6 +33,17 @@ DEFAULT_SEQ_LEN = 1024
 EPOCHS = {"pretrain": 1, "sft": 3, "dpo": 2, "kto": 2}
 LEARNING_RATE = {"pretrain": 1.0e-4, "sft": 2.0e-4, "dpo": 5.0e-5, "kto": 5.0e-5}
 EVAL_LOSS = {"metric": "eval_loss", "higher_is_better": False, "max_regression": 0.0}
+# A MatMul-free model (Q5). Its weights are rounded to three values, so a step too small
+# to move a weight across a rounding point changes nothing: it is trained with a far
+# larger learning rate than a transformer. 4e-3 is what its authors used for their
+# smallest model (2.5e-3 and 1.5e-3 for the larger two). They did not adapt a trained
+# model; a tenth of that is this project's starting point, not theirs.
+MATMULFREE_PEAK_LR = 4.0e-3
+MATMULFREE_ADAPT_LR = 4.0e-4
+# Ternary experts added to a checkpoint (X5). The experts start as copies of trained
+# weights, so the step is small: 1e-4 is the rate the MoTE paper is reported to use for
+# this stage. It has not been tuned here.
+TERNARY_EXPERTS_LR = 1.0e-4
 
 
 @dataclass(frozen=True)
@@ -96,6 +107,8 @@ def build(
     d_model: int = 512,
     n_layers: int = 8,
     n_heads: int = 8,
+    matmulfree: bool = False,
+    ternary_experts: int | None = None,
     validate: bool = True,
 ) -> dict[str, Any]:
     """The recipe for these datasets, as a document ``parse_recipe`` accepts.
@@ -103,8 +116,13 @@ def build(
     Exactly one of ``checkpoint`` (adapt it) and ``tokenizer`` (train a new model, whose
     size is ``d_model``, ``n_layers`` and ``n_heads``) is given. ``moe`` is a number of
     experts: a new model is then a mixture of experts, and a checkpoint is converted to
-    one. ``max_seq_len`` is by default 1024, or what the checkpoint can read if that is less. Raises ``ValueError`` for options that cannot go together, and ``RecipeError``
-    if the result would not be a valid recipe.
+    one. ``matmulfree`` makes a new model a MatMul-free one (ternary weights, no
+    attention); a checkpoint that is one is seen to be. Such a model is trained in full
+    at every stage, on text and conversations only. ``ternary_experts`` gives every layer of
+    a dense checkpoint that many ternary experts beside its own MLP, and every stage then
+    trains the experts alone. ``max_seq_len`` is by default 1024,
+    or what the checkpoint can read if that is less. Raises ``ValueError`` for options
+    that cannot go together, and ``RecipeError`` if the result would not be a valid recipe.
     """
     if (checkpoint is None) == (tokenizer is None):
         raise ValueError("give a checkpoint to adapt, or a tokenizer to train a new model from scratch: one of the two")
@@ -114,6 +132,28 @@ def build(
         raise ValueError(f"method must be one of {', '.join(METHODS)}")
     if moe is not None and moe < 2:
         raise ValueError("an MoE model has 2 experts or more")
+    if matmulfree and checkpoint is not None:
+        raise ValueError("a checkpoint is the kind of model it is: --matmulfree is for a new model, with --tokenizer")
+    ternary = matmulfree or (checkpoint is not None and checkpoint.family == "matmulfree")
+    if ternary and moe is not None:
+        raise ValueError("a MatMul-free model cannot be a mixture of experts")
+    refused = sorted({STAGE_OF[folder.kind] for folder in data} & {"dpo", "kto"}) if ternary else []
+    if refused:
+        raise ValueError(f"a MatMul-free model is trained on text and conversations: a {refused[0]} stage runs on "
+                         f"LLaMA-Factory, which cannot load one")  # fmt: skip
+    if ternary_experts is not None:
+        if checkpoint is None:
+            raise ValueError("ternary experts are added to a model that exists: give --checkpoint, not --tokenizer")
+        if ternary_experts < 2:
+            raise ValueError("a model is given 2 ternary experts or more")
+        if moe is not None:
+            raise ValueError("--moe and --ternary-experts each turn the checkpoint into a mixture of experts: give one")
+        if checkpoint.family != "dense":
+            raise ValueError(f"ternary experts are added to a dense model; {checkpoint.id} is {checkpoint.family}")
+        refused = sorted({STAGE_OF[folder.kind] for folder in data} & {"dpo", "kto"})
+        if refused:
+            raise ValueError(f"a model with ternary experts is trained on text and conversations: a {refused[0]} stage "
+                             f"runs on LLaMA-Factory, which cannot load one")  # fmt: skip
     if max_seq_len is None:
         max_seq_len = DEFAULT_SEQ_LEN if checkpoint is None else min(DEFAULT_SEQ_LEN, checkpoint.max_positions)
     if max_seq_len < 1:
@@ -132,15 +172,17 @@ def build(
     scratch, converting = checkpoint is None, checkpoint is not None and moe is not None
 
     if scratch:
-        blueprint: dict[str, Any] = {"family": "moe" if moe else "dense"}
+        blueprint: dict[str, Any] = {"family": "matmulfree" if ternary else "moe" if moe else "dense"}
         if moe:
             blueprint["moe"] = {"experts": moe, "top_k": 2}
-        blueprint.update(vocab_size=tokenizer.vocab_size, d_model=d_model, n_layers=n_layers, n_heads=n_heads, max_seq_len=max_seq_len)
+        # A MatMul-free model has no attention, so no heads to count: 1 is what its releases use.
+        blueprint.update(vocab_size=tokenizer.vocab_size, d_model=d_model, n_layers=n_layers,
+                         n_heads=1 if ternary else n_heads, max_seq_len=max_seq_len)  # fmt: skip
         init: dict[str, Any] = {
             "mode": "scratch",
             "tokenizer_sha256": tokenizer.sha256,
             "seed": 1,
-            "schedule": {"warmup_steps": 500, "peak_lr": 3.0e-4, "decay": "cosine"},
+            "schedule": {"warmup_steps": 500, "peak_lr": MATMULFREE_PEAK_LR if ternary else 3.0e-4, "decay": "cosine"},
             "blueprint": blueprint,
         }
     else:
@@ -149,6 +191,10 @@ def build(
         if converting:
             init["seed"] = 1
             init["transforms"] = [{"kind": "moe_upcycle", "experts": moe, "top_k": 2, "acknowledge": "architecture-change"}]
+        if ternary_experts:
+            init["seed"] = 1
+            init["transforms"] = [{"kind": "ternary_experts", "experts": ternary_experts, "top_k": 1, "init": "copy",
+                                   "acknowledge": "architecture-change"}]  # fmt: skip
 
     licenses = sorted({license for folder in ordered for license in folder.licenses})
     own = model_license(checkpoint)
@@ -168,20 +214,25 @@ def build(
             "checkpoint_every": min(500, max(10, math.ceil(folder.records / size) // 4)),
         }
         if not (whole and scratch):  # a new model's first stage follows the schedule in init
-            params["learning_rate"] = 5.0e-5 if whole else LEARNING_RATE[kind]
-        stage: dict[str, Any] = {"name": stage_name, "kind": kind, "method": "full" if whole else method, "max_seq_len": max_seq_len}
+            params["learning_rate"] = (TERNARY_EXPERTS_LR if ternary_experts else MATMULFREE_ADAPT_LR if ternary
+                                       else 5.0e-5 if whole else LEARNING_RATE[kind])  # fmt: skip
+        if ternary_experts:  # the experts and their routers are trained; what the model had is frozen
+            params["trainable"] = "experts"
+        stage: dict[str, Any] = {"name": stage_name, "kind": kind,
+                                 "method": "full" if whole or ternary or ternary_experts else method,
+                                 "max_seq_len": max_seq_len}  # fmt: skip
         if folder.manifest_id != ordered[0].manifest_id:
             stage["data"] = {"manifest": folder.manifest_id}
         stage["params"] = params
         stage["exit_gate"] = [dict(EVAL_LOSS)]
         if kind == "dpo":  # the share of held-out pairs in which the better reply is preferred
             stage["exit_gate"].append({"metric": "eval_accuracy", "higher_is_better": True, "floor": 0.6})
-        if whole and moe:
+        if (whole and moe) or (index == 0 and ternary_experts):
             stage["exit_gate"].append({"metric": "router_entropy", "higher_is_better": True, "floor": 0.6})
         stages.append(stage)
 
     abort: dict[str, Any] = {"loss_spike_factor": 3.0, "on_nan": "rollback"}
-    if moe:
+    if moe or ternary_experts:
         abort["min_router_entropy"] = 0.5  # required for an MoE model
     recipe = {
         "spec": 1,

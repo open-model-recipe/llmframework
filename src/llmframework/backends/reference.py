@@ -63,6 +63,15 @@ STAGE_PARAMS: Mapping[str, Any] = {
     "lora_rank": 8,
     "lora_alpha": 16,
     "lora_targets": ("q_proj", "v_proj"),
+    # A MatMul-free model only: auto | llmframework | mmfreelm (``matmulfree.kernels``).
+    "matmulfree_kernels": "auto",
+    # all | experts. ``experts``, for a model with ternary experts only: the routers and
+    # experts are trained and everything the dense model had is frozen (X4).
+    "trainable": "all",
+    # off | bf16. ``bf16``: the forward pass of a training step computes in 16 bits where
+    # that is safe, which halves the memory of what it holds for the backward pass. The
+    # weights, their gradients and the optimizer's state are not changed by it.
+    "autocast": "off",
 }
 DEFAULT_LEARNING_RATE = {"full": 3.0e-4, "lora": 2.0e-4}
 DECAYS = ("cosine", "linear", "constant")
@@ -83,8 +92,12 @@ UPCYCLE_TOLERANCE = 1.0e-4
 # Config fields that say how a model was saved, not what it is.
 _VOLATILE_CONFIG = frozenset({"_name_or_path", "transformers_version", "dtype", "torch_dtype"})
 _MOE_CONFIG = frozenset({"num_local_experts", "num_experts", "num_experts_per_tok", "moe_num_experts", "n_experts"})
+# The ``model_type`` of a MatMul-free model (``backends/matmulfree.py``, which needs PyTorch to import).
+_MATMULFREE_TYPE = "hgrn_bit"
+_TERNARY_EXPERTS_TYPE = "ternary_experts"
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _FRONT_MATTER_LICENSE = re.compile(r"^license:[ \t]*[\"']?([^\s\"']+)", re.MULTILINE)
+_FRONT_MATTER_LICENSE_NAME = re.compile(r"^license_name:[ \t]*[\"']?([^\s\"']+)", re.MULTILINE)
 
 
 def _tokenizer_file(path: Path) -> Path:
@@ -104,13 +117,20 @@ def describe_tokenizer_file(path: Path) -> TokenizerInfo:
 
 
 def _declared_license(directory: Path) -> str:
-    """The licence a checkpoint directory declares in its model card, or ``UNKNOWN``."""
+    """The licence a checkpoint directory declares in its model card, or ``UNKNOWN``.
+
+    A card whose licence is not one of the Hub's own says ``license: other`` and names it
+    in ``license_name``: that is ``LicenseRef-<name>`` here (M7)."""
     card = directory / "README.md"
     if card.is_file():
         text = card.read_text(encoding="utf-8", errors="replace")
         if text.startswith("---"):
             front = text[3:].split("\n---", 1)[0]
             found = _FRONT_MATTER_LICENSE.search(front)
+            if found and found.group(1).lower() == "other":
+                named = _FRONT_MATTER_LICENSE_NAME.search(front)
+                if named:
+                    return "LicenseRef-" + re.sub(r"[^A-Za-z0-9.-]+", "-", named.group(1)).strip("-")
             if found:
                 return found.group(1)
     return "UNKNOWN"
@@ -135,7 +155,7 @@ def describe_directory(directory: Path, ref: str, revision: str | None = None) -
         revision=revision or tree_sha256(directory)[:40],
         tokenizer_sha256=tokenizer.sha256,
         vocab_size=int(config.get("vocab_size") or 0),
-        family="moe" if _MOE_CONFIG & config.keys() else "dense",
+        family="matmulfree" if config.get("model_type") == _MATMULFREE_TYPE else "moe" if _MOE_CONFIG & config.keys() else "dense",
         architecture_sha256=sha256_bytes(canonical_json(stable).encode("utf-8")),
         license=_declared_license(directory),
         max_positions=int(positions),
@@ -256,28 +276,47 @@ def upcycle(torch, transformers, dense, *, experts: int, top_k: int, router_aux_
     return model
 
 
-def upcycle_difference(torch, dense, model, seed: int) -> float:
-    """The largest difference between the two models' outputs on the same tokens, relative
-    to the size of the dense model's outputs. The tokens are random, from ``seed``."""
+def _sample_logits(torch, model, seed: int):
+    """What ``model`` predicts for a few random tokens drawn from ``seed``."""
     generator = torch.Generator().manual_seed(seed)
-    config = dense.config
+    config = model.config
     width = max(2, min(16, int(getattr(config, "max_position_embeddings", 16) or 16)))
     ids = torch.randint(0, int(config.vocab_size), (2, width), generator=generator)
-    was = dense.training, model.training
-    dense.eval(), model.eval()
+    was = model.training
+    model.eval()
     with torch.no_grad():
-        expected, found = dense(input_ids=ids).logits.double(), model(input_ids=ids).logits.double()
-    dense.train(was[0]), model.train(was[1])
+        logits = model(input_ids=ids).logits.double()
+    model.train(was)
+    return logits
+
+
+def _relative_difference(expected, found) -> float:
     return float((expected - found).abs().max() / expected.abs().max().clamp_min(1.0e-12))
 
 
-def _load(transformers, path: str | Path):
+def upcycle_difference(torch, dense, model, seed: int) -> float:
+    """The largest difference between the two models' outputs on the same tokens, relative
+    to the size of the dense model's outputs. The tokens are random, from ``seed``."""
+    return _relative_difference(_sample_logits(torch, dense, seed), _sample_logits(torch, model, seed))
+
+
+def _load(transformers, path: str | Path, kernels: str | None = None):
     """Load a model from a directory, running only the code that is installed here.
 
     By default ``transformers`` swaps some layers of a loaded model for compiled
     "kernels" that it fetches from the Hugging Face Hub when the model runs on a GPU.
     That is a download nobody asked for, of code no recipe pins, so it is switched off.
+
+    A MatMul-free model is not one ``transformers`` knows: it is loaded by the
+    implementation ``kernels`` names (default: this project's own). Nor is a model
+    with ternary experts, which this project's code loads.
     """
+    from llmframework.backends import matmulfree, ternary_experts
+
+    if matmulfree.is_matmulfree(path):
+        return matmulfree.load_model(path, kernels or matmulfree.OWN)
+    if ternary_experts.is_ternary_experts(path):
+        return ternary_experts.load_model(path)
     return transformers.AutoModelForCausalLM.from_pretrained(str(path), use_kernels=False)
 
 
@@ -345,7 +384,8 @@ class ReferenceBackend:
     # ------------------------------------------------------------------ describing
 
     def capabilities(self) -> frozenset[str]:
-        return frozenset({"base", "scratch", "dense", "moe", "moe_upcycle", "full", "lora", "pretrain", "sft"})
+        return frozenset({"base", "scratch", "dense", "moe", "matmulfree", "moe_upcycle", "ternary_experts", "full", "lora",
+                          "pretrain", "sft"})  # fmt: skip
 
     def versions(self) -> Mapping[str, str]:
         found = {}
@@ -354,6 +394,10 @@ class ReferenceBackend:
                 found[package] = importlib.metadata.version(package)
             except importlib.metadata.PackageNotFoundError:
                 found[package] = "not installed"
+        try:  # only a MatMul-free model can use it; named when it is there, so a run says what trained it
+            found["mmfreelm"] = importlib.metadata.version("mmfreelm")
+        except importlib.metadata.PackageNotFoundError:
+            pass
         return found
 
     def _resolve(self, ref: str, revision: str) -> tuple[Path, CheckpointInfo]:
@@ -434,6 +478,19 @@ class ReferenceBackend:
             problems.append(("invalid_param", f"decay must be one of {', '.join(DECAYS)}"))
         if not settings["lora_targets"] or not all(isinstance(name, str) for name in settings["lora_targets"]):
             problems.append(("invalid_param", "params.lora_targets must be a list of module names"))
+        wanted_kernels = settings.pop("matmulfree_kernels")
+        if wanted_kernels not in ("auto", "llmframework", "mmfreelm"):
+            problems.append(("invalid_param", "params.matmulfree_kernels must be auto, llmframework or mmfreelm"))
+        autocast = settings.pop("autocast")
+        if autocast not in ("off", "bf16"):
+            problems.append(("invalid_param", "params.autocast must be off or bf16"))
+        elif autocast != "off":
+            settings["autocast"] = autocast  # recorded only when it is on: a stage without it renders as it always did
+        ternary: Mapping[str, Any] | None = None  # the config of a MatMul-free model, if that is what is trained
+        trainable = settings.pop("trainable")
+        if trainable not in ("all", "experts"):
+            problems.append(("invalid_param", "params.trainable must be all or experts"))
+        with_experts = False  # whether the model trained has ternary experts
 
         model: dict[str, Any]
         if origin is not None:
@@ -447,6 +504,18 @@ class ReferenceBackend:
             if blueprint["d_model"] % blueprint["n_heads"]:
                 problems.append(("invalid_param", "blueprint.d_model must be divisible by blueprint.n_heads"))
             routing: dict[str, Any] = {}
+            if blueprint["family"] == "matmulfree":
+                # Q1. The MLP's width is their rule: two thirds of the ratio, in steps of 256.
+                ternary = {
+                    "vocab_size": blueprint["vocab_size"],
+                    "hidden_size": blueprint["d_model"],
+                    "num_hidden_layers": blueprint["n_layers"],
+                    "num_heads": blueprint["n_heads"],
+                    "hidden_ratio": options["mlp_ratio"],
+                    "intermediate_size": 256 * ((int(blueprint["d_model"] * options["mlp_ratio"] * 2 / 3) + 255) // 256),
+                    "max_position_embeddings": blueprint["max_seq_len"],
+                    "tie_word_embeddings": bool(options["tie_word_embeddings"]),
+                }
             if blueprint["family"] == "moe":
                 moe = blueprint["moe"]
                 given = dict(moe.get("params") or {})
@@ -458,7 +527,7 @@ class ReferenceBackend:
                 # Each expert is a whole MLP of the size given: ``intermediate_size`` is per expert.
                 routing = {"num_local_experts": moe["experts"], "num_experts_per_tok": moe["top_k"],
                            "router_aux_loss_coef": coef, "sliding_window": None}  # fmt: skip
-            model = {
+            model = {"source": "blueprint", "architecture": _MATMULFREE_TYPE, "config": ternary} if ternary else {
                 "source": "blueprint",
                 "architecture": "mixtral" if routing else "llama",
                 "config": {
@@ -505,11 +574,65 @@ class ReferenceBackend:
                     problems.append(("unsupported_transform", trouble))
                 model["upcycle"] = {"architecture": "mixtral", "experts": amount, "top_k": top_k,
                                     "router_aux_loss_coef": coef, "tolerance": UPCYCLE_TOLERANCE}  # fmt: skip
+            adding = [t for t in recipe.init.get("transforms") or () if t.get("kind") == "ternary_experts"]
+            if adding and origin is None:  # X1–X3
+                _libraries()
+                from llmframework.backends import ternary_experts
+
+                transform = adding[0]
+                problems.extend(ternary_experts.transform_problems(transform))
+                trouble = ternary_experts.config_problem(config)
+                if trouble:
+                    problems.append(("unsupported_transform", trouble))
+                chosen = {key: transform.get(key, default) for key, default in ternary_experts.DEFAULTS.items()}
+                model["ternary_experts"] = {"experts": transform.get("experts"), **chosen,
+                                            "router_start_batches": ternary_experts.ROUTER_START_BATCHES}
+                if chosen["init"] == "zero":  # the converted model computes what the dense one did
+                    model["ternary_experts"]["tolerance"] = UPCYCLE_TOLERANCE
+                with_experts = True
+            if config.get("model_type") == _TERNARY_EXPERTS_TYPE:
+                with_experts = True
+                if config.get("packed"):  # X6
+                    problems.append(("unsupported_stage",
+                                     "this model is packed for running: its experts are stored as the ternary values "
+                                     "they compute with, and cannot be trained. Train the model it was packed from"))  # fmt: skip
+            if with_experts:
+                model["trainable"] = trainable  # X4
+                if method != "full":
+                    problems.append(("unsupported_stage",
+                                     f"a model with ternary experts is trained with full, not {method}: an adapter "
+                                     f"would be laid over the experts' unrounded weights. To train the experts alone, "
+                                     f"use full with `trainable: experts` in the stage's params"))  # fmt: skip
+            if config.get("model_type") == _MATMULFREE_TYPE:
+                ternary = config
             if _MOE_CONFIG & config.keys() and "output_router_logits" not in config:
                 # S6: a router that cannot be watched is not trained.
                 problems.append(("unsupported_stage",
                                  f"the reference backend cannot observe the router of a {config.get('model_type')} "
                                  f"model, so it cannot watch it for collapse"))  # fmt: skip
+        # Whether the model is known here: one loaded from a folder that could be read, or one built from a blueprint.
+        known = start_dir is not None or (recipe.mode == "scratch" and origin is None)
+        if trainable == "experts" and known and not with_experts:  # X4: never silently ignored
+            problems.append(("unsupported_stage",
+                             "params.trainable: experts is for a model with ternary experts, and this one has none"))
+        if ternary is not None and not problems:
+            if method != "full":  # Q2
+                problems.append(("unsupported_stage",
+                                 f"a MatMul-free model is trained with full, not {method}: its weights are ternary, "
+                                 f"and an adapter's would not be once merged into them"))  # fmt: skip
+            torch, _, _ = _libraries()
+            from llmframework.backends import matmulfree
+
+            trouble = matmulfree.config_problem(ternary)
+            if trouble:
+                problems.append(("unsupported_stage", trouble))
+            try:  # Q4: their GPU kernels where they work, this project's own everywhere else
+                model["kernels"], why = matmulfree.kernels(wanted_kernels, self._torch_device(torch))
+            except ValueError as error:
+                problems.append(("backend_unavailable", str(error)))
+            else:
+                if why:
+                    model["kernels_note"] = f"mmfreelm is not used: {why}"
         if problems:
             codes = list(dict.fromkeys(code for code, _ in problems))
             raise PreflightError(f"stage {stage.get('name')}: " + "; ".join(m for _, m in problems), codes=codes)
@@ -568,18 +691,23 @@ class ReferenceBackend:
         starting point when ``checkpoint`` is None."""
         torch, transformers, peft = _libraries()
         lora = settings["method"] == "lora"
+        kernels = settings["model"].get("kernels")
         if checkpoint is not None and not lora:
-            return _load(transformers, str(checkpoint))
+            return _load(transformers, str(checkpoint), kernels)
         start_dir = self._start_dir(recipe, origin)
         if start_dir is None:
             torch.manual_seed(settings["seed"])  # the initial weights are part of the recipe (P10)
             config = settings["model"]["config"]
-            if settings["model"]["architecture"] == "mixtral":
+            if settings["model"]["architecture"] == _MATMULFREE_TYPE:
+                from llmframework.backends import matmulfree
+
+                model = matmulfree.new_model(config, kernels)
+            elif settings["model"]["architecture"] == "mixtral":
                 model = transformers.MixtralForCausalLM(transformers.MixtralConfig(**config))
             else:
                 model = transformers.LlamaForCausalLM(transformers.LlamaConfig(**config))
         else:
-            model = _load(transformers, str(start_dir))
+            model = _load(transformers, str(start_dir), kernels)
             wanted = settings["model"].get("upcycle")
             if wanted:
                 dense, model = model, upcycle(
@@ -593,6 +721,34 @@ class ReferenceBackend:
                         f"{difference:.3g} of their size (allowed: {wanted['tolerance']:g}); it was not trained",
                         codes=["upcycle_mismatch"],
                     )
+            adding = settings["model"].get("ternary_experts")
+            if adding:
+                from llmframework.backends import ternary_experts
+
+                before = _sample_logits(torch, model, settings["seed"]) if "tolerance" in adding else None
+                try:
+                    model = ternary_experts.add_experts(
+                        model, experts=adding["experts"], top_k=adding["top_k"], init=adding["init"],
+                        router_aux_loss_coef=adding["router_aux_loss_coef"], seed=settings["seed"],
+                    )  # fmt: skip
+                except ValueError as error:
+                    raise BackendError(f"ternary_experts: the checkpoint cannot be given experts: {error}",
+                                       codes=["unsupported_transform"]) from error  # fmt: skip
+                if before is not None:  # X2: experts that start at zero change nothing yet
+                    difference = _relative_difference(before, _sample_logits(torch, model, settings["seed"]))
+                    if not difference <= adding["tolerance"]:
+                        raise BackendError(
+                            f"ternary_experts: with experts that start at zero the model's outputs still differ "
+                            f"from the dense model's by {difference:.3g} of their size (allowed: "
+                            f"{adding['tolerance']:g}); it was not trained",
+                            codes=["upcycle_mismatch"],
+                        )
+        if trainable and not lora and start_dir is not None and settings["model"].get("trainable") != "experts":
+            # Weights that are trained are held in 32 bits: a released checkpoint is usually
+            # stored in 16, where most of a training step is smaller than the next value a
+            # weight can take. Widening adds nothing and loses nothing. Weights that stay
+            # frozen (everything but the experts, with `trainable: experts`) stay as stored.
+            model.float()
         if not lora or (checkpoint is None and not trainable):
             return model
         if checkpoint is not None:
@@ -618,6 +774,10 @@ class ReferenceBackend:
         return batch, sum(len(row) for row in rows), sum(max(len(row) - 1, 0) for row in rows)
 
     def _optimizer(self, torch, model, settings: Mapping[str, Any]):
+        if settings["model"].get("trainable") == "experts":  # X4: what the dense model had is frozen
+            from llmframework.backends import ternary_experts
+
+            ternary_experts.train_only_experts(model)
         trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
         return torch.optim.AdamW(trainable, lr=settings["learning_rate"], weight_decay=settings["weight_decay"]), trainable
 
@@ -626,12 +786,13 @@ class ReferenceBackend:
         """One optimizer step. Returns the loss and, for a mixture-of-experts model, the
         expert load of its least balanced layer on this batch. With a router the loss is
         the model's own, which includes its load-balancing term."""
-        if routing is None:
-            output, load = model(**batch), None
-        else:
-            output = model(**batch, output_router_logits=True)
-            load = _least_balanced(_expert_counts(torch, output.router_logits, batch["attention_mask"], routing))
-        loss = output.loss
+        with torch.autocast(batch["input_ids"].device.type, dtype=torch.bfloat16, enabled=settings.get("autocast") == "bf16"):
+            if routing is None:
+                output, load = model(**batch), None
+            else:
+                output = model(**batch, output_router_logits=True)
+                load = _least_balanced(_expert_counts(torch, output.router_logits, batch["attention_mask"], routing))
+        loss = output.loss.float()
         value = float(loss.detach())
         if math.isfinite(value):  # a non-finite loss is reported, never applied
             optimizer.zero_grad(set_to_none=True)
@@ -651,6 +812,13 @@ class ReferenceBackend:
         encoder = _Encoder(self._tokenizer_path(recipe))
         device = self._torch_device(torch)
         model = self._model(recipe, settings, start.checkpoint, trainable=True, origin=origin).to(device)
+        if settings["model"].get("ternary_experts") and start.checkpoint is None:  # X2: routers that are new
+            from llmframework.backends import ternary_experts
+
+            ternary_experts.centre_routers(model, (
+                self._collate(torch, device, encoder, data.records(step), settings["max_seq_len"])[0]
+                for step in range(min(settings["model"]["ternary_experts"]["router_start_batches"], total_steps))
+            ))  # fmt: skip
         # What this stage's checkpoints are built on, written into each of them for export.
         base = None
         if origin is not None:

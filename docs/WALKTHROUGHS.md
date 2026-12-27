@@ -24,6 +24,8 @@ Pick the walkthrough that matches what you have:
 | A lot of text and no model | [5. Train a new model from scratch](#5-train-a-new-model-from-scratch) |
 | Project Gutenberg books, the documentation of Git repositories, a Stack Overflow data dump | [8. Books, documentation and a question-and-answer site](#8-books-documentation-and-a-question-and-answer-site) |
 | The wish for a mixture-of-experts (MoE) model | [6. Train an MoE model from scratch](#6-train-an-moe-model-from-scratch) or [7. Convert a model to MoE](#7-convert-a-model-to-moe) |
+| The wish for a model with ternary weights and no attention | [9. Train a MatMul-free model](#9-train-a-matmul-free-model) |
+| A model you want more capacity in, for little extra memory | [10. Add ternary experts to a model](#10-add-ternary-experts-to-a-model) |
 
 ## How to run the commands
 
@@ -556,6 +558,200 @@ Things to adjust:
   saw most recently.
 - **From scratch.** With no model to adapt, give `recipe` a `--tokenizer` in place of
   `--checkpoint`, as in walkthrough 5: the first stage is then trained in full.
+
+## 9. Train a MatMul-free model
+
+A [MatMul-free model](../README.md#matmul-free-models) has weights of three values
+(-1, 0 and 1) and a recurrent unit where other models have attention. It is trained from
+scratch as in walkthrough 5, with `--matmulfree`.
+
+**You need:** text in `raw/text/`, held-out text, and `tokenizer/tokenizer.json`.
+
+```
+python -m llmframework convert raw/text --license CC-BY-4.0 --out data
+python -m llmframework convert raw-held-out/text --license CC-BY-4.0 --out eval
+python -m llmframework recipe --data data --eval eval --tokenizer tokenizer/tokenizer.json --matmulfree --name my-matmulfree-model --d-model 512 --n-layers 8
+```
+
+```yaml
+# recipe: a MatMul-free model from scratch
+spec: 1
+name: my-matmulfree-model
+init:
+  mode: scratch
+  tokenizer_sha256: "<the hash of its tokenizer>"
+  seed: 1
+  schedule: {warmup_steps: 500, peak_lr: 4.0e-3, decay: cosine}
+  blueprint:
+    family: matmulfree
+    vocab_size: 32000
+    d_model: 512
+    n_layers: 8
+    n_heads: 1                       # the model has no attention, so nothing uses this
+    max_seq_len: 1024
+data:
+  manifest: "<the manifest id of data>"
+  licenses: [CC-BY-4.0]
+budget: {max_gpu_hours: 24}
+abort: {loss_spike_factor: 3.0, on_nan: rollback}
+stages:
+  - name: pretrain
+    kind: pretrain
+    method: full
+    max_seq_len: 1024
+    params: {batch_size: 16, epochs: 1, checkpoint_every: 500}
+    exit_gate:
+      - {metric: eval_loss, higher_is_better: false, max_regression: 0.0}
+```
+
+```
+python -m llmframework train recipe.yaml --data data --eval eval --out runs/my-matmulfree-model --tokenizer tokenizer/tokenizer.json
+```
+
+What differs from walkthrough 5:
+
+- **The learning rate is more than ten times higher.** A step too small to move a weight
+  past a rounding point changes nothing, so these models are trained with large steps.
+  `4.0e-3` is what the model's authors used for their smallest model.
+- **Every stage is `full`.** There is no LoRA or QLoRA for this model, here or in a later
+  stage: give `recipe` conversations as well and its `sft` stage is `full` too.
+- **Text and conversations only.** Preference and feedback stages (`dpo`, `kto`) are not
+  available for it.
+- **Two pieces of code can train it**, and the faster one is used where it works: see
+  [MatMul-free models](../README.md#matmul-free-models). The file
+  `pretrain.reference.json` in the run's folder says which one trained yours, and why.
+
+To adapt a released MatMul-free model instead, give `recipe` its folder with
+`--checkpoint`, as in walkthrough 1: it is recognised, and its stages are written as `full`.
+
+## 10. Add ternary experts to a model
+
+The model you start from keeps everything it has, as it is. Every layer gets a router and
+four experts beside its own MLP, with weights of three values (-1, 0 and 1), and only
+those are trained. The finished model is then packed for running, with the experts stored
+as two bits a weight. [Ternary experts](../README.md#ternary-experts) says what this is
+and what it costs.
+
+The example is Qwen2.5-Coder-3B, trained on Stack Overflow's answers. Any model the
+README lists works the same way, with any converted data.
+
+**You need:** the Stack Overflow data dump in `raw/stackoverflow.com.7z`
+([what the README says about it](../README.md#stack-overflow-and-other-stack-exchange-sites)),
+about 7 GB of disk for the model, and a great deal of GPU memory: see the table below
+before you start.
+
+**1. Download the model** into a folder. Nothing in this project downloads a model by
+itself; the tool that does is installed with it:
+
+```
+hf download Qwen/Qwen2.5-Coder-3B --local-dir checkpoints/Qwen2.5-Coder-3B
+```
+
+In a container: `docker run --rm -v ${PWD}:/work --entrypoint hf llmframework download Qwen/Qwen2.5-Coder-3B --local-dir checkpoints/Qwen2.5-Coder-3B`.
+
+To see what was downloaded as a recipe will pin it (its revision, its tokenizer, its
+licence):
+
+```
+python -m llmframework describe checkpoints/Qwen2.5-Coder-3B --name Qwen/Qwen2.5-Coder-3B
+```
+
+**2. Convert the data**, once for training and once for the questions held out to judge
+the result:
+
+```
+python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --set part=training --out data/answers
+python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --set part=held_out --out eval/answers
+```
+
+**3. Write the recipe:**
+
+```
+python -m llmframework recipe --data data/answers --eval eval/answers --checkpoint Qwen/Qwen2.5-Coder-3B=checkpoints/Qwen2.5-Coder-3B --ternary-experts 4 --name qwen-coder-3b-experts
+```
+
+```yaml
+# recipe: add ternary experts to Qwen2.5-Coder-3B, and train them
+spec: 1
+name: qwen-coder-3b-experts
+init:
+  mode: base
+  checkpoint: Qwen/Qwen2.5-Coder-3B
+  revision: "<the model's revision>"
+  tokenizer_sha256: "<the hash of its tokenizer>"
+  seed: 1                            # the routers are new: their starting weights come from this
+  transforms:
+    - {kind: ternary_experts, experts: 4, top_k: 1, init: copy, acknowledge: architecture-change}
+data:
+  manifest: "<the manifest id of data/answers>"
+  licenses: [CC-BY-SA-4.0, LicenseRef-qwen-research]   # the data's licence, and the model's own
+budget: {max_gpu_hours: 24}
+abort: {loss_spike_factor: 3.0, on_nan: rollback, min_router_entropy: 0.5}
+stages:
+  - name: sft
+    kind: sft
+    method: full
+    max_seq_len: 1024
+    params: {batch_size: 4, epochs: 3, checkpoint_every: 250, learning_rate: 1.0e-4, trainable: experts}
+    exit_gate:
+      - {metric: eval_loss, higher_is_better: false, max_regression: 0.0}
+      - {metric: router_entropy, higher_is_better: true, floor: 0.6}
+```
+
+**4. Train, then pack:**
+
+```
+python -m llmframework train recipe.yaml --data data/answers --eval eval/answers --out runs/qwen-coder-3b-experts --checkpoint Qwen/Qwen2.5-Coder-3B=checkpoints/Qwen2.5-Coder-3B
+python -m llmframework pack runs/qwen-coder-3b-experts/01-sft/export --out packed/qwen-coder-3b-experts
+```
+
+**What it needs.** Training holds, for every weight of every expert, the weight, its
+gradient and two values of the optimizer, each in 32 bits: 16 bytes a weight, and four
+experts in every layer are four times the weights of all the model's MLPs. The model's
+own weights are frozen and stay in the 16 bits they are stored in.
+
+| Model | Licence | Download | To train four experts in every layer | The packed model |
+|---|---|---|---|---|
+| `Qwen/Qwen2.5-Coder-0.5B` | Apache-2.0 | 1.0 GB | about 21 GB | 1.3 GB |
+| `Qwen/Qwen2.5-Coder-1.5B` | Apache-2.0 | 3.1 GB | about 77 GB | 4.2 GB |
+| `Qwen/Qwen2.5-Coder-3B` | Qwen research licence | 6.2 GB | about 162 GB | 8.6 GB |
+
+The training figures are weights, gradients and optimizer alone; what a step holds while
+it computes comes on top, and grows with the batch and the context length. They are
+arithmetic from the models' published sizes: none of these runs has been made. The 3B
+model does not fit one GPU in common use, the 1.5B model needs an 80 GB one, and none of
+the three fits an 11 GB card. Fewer experts cost in proportion (`--ternary-experts 2`
+halves the training figure, less the model itself). There is no setting yet that gives
+experts to some layers only.
+
+**The same with Qwen2.5-Coder-1.5B:** write `Qwen2.5-Coder-1.5B` wherever these commands
+say `Qwen2.5-Coder-3B` (the download, `describe`, and both `--checkpoint` options), and
+choose your own `--name` and `--out`. Its licence is Apache-2.0, which the recipe then
+lists in place of `LicenseRef-qwen-research`.
+
+What to know:
+
+- **The model's licence.** Qwen2.5-Coder-3B is under the Qwen research licence, not an
+  open-source one: read `checkpoints/Qwen2.5-Coder-3B/LICENSE` for what it allows before
+  you train on it or share the result. Its model card says `license: other` and names
+  the licence, which the recipe lists as `LicenseRef-qwen-research`. The 0.5B and 1.5B
+  models are Apache-2.0.
+- **`trainable: experts`** is what keeps the model's own weights as they were. Without
+  it, `full` trains everything, in 32 bits: for the 3B model that is about 49 GB more.
+- **`init: copy`** starts every expert as a copy of its layer's MLP, as the paper this
+  follows does. The model is then not quite the model you started from until training
+  has settled it: with little data, write `init: zero` in the file instead, and the
+  model starts as exactly the one you gave it.
+- **Less memory for a step:** add `autocast: bf16` to the stage's `params`. The step then
+  computes in 16 bits where that is safe; the weights, gradients and optimizer stay in 32.
+- **The model is now a mixture of experts**, so the recipe sets `min_router_entropy`
+  and holds the routers to using their experts, as in walkthrough 6.
+- **More data** is more `--data` folders (with an `--eval` for each): text for a
+  `pretrain` stage, conversations for `sft`. Votes as preferences
+  (`--set records=preferences`) make a `dpo` stage, which a model with experts cannot run.
+- **`pack` is the last step**, and what makes the experts small: the trained model holds
+  them in full precision. Keep the trained model: a packed one cannot be trained further.
+  The packed model keeps the precision of the model's own weights (16 bits here).
 
 ## When a command stops with an error
 

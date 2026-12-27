@@ -254,7 +254,7 @@ def installer():
 
 ALL = {name: "1.0" for name, *_ in (
     ("llmframework",), ("PyTorch",), ("transformers",), ("PEFT",), ("tokenizers",), ("LLaMA-Factory",), ("PyYAML",),
-    ("pypdf",), ("openpyxl",), ("xlrd",), ("bitsandbytes",))}  # fmt: skip
+    ("pypdf",), ("openpyxl",), ("xlrd",), ("bitsandbytes",), ("mmfreelm",))}  # fmt: skip
 GPU = {"usable": True, "name": "A GPU", "problem": None}
 NO_GPU = {"usable": False, "name": None, "problem": "PyTorch 2.16.0+cpu is a CPU-only build."}
 
@@ -273,6 +273,7 @@ def test_the_installer_installs_in_order_and_stops_at_a_failure(installer, monke
     monkeypatch.setattr(installer, "_needs_compiler", lambda: True)
     monkeypatch.setattr(installer, "probe", lambda: {"found": ALL, "gpu": GPU})
     monkeypatch.setattr(installer.subprocess, "call", lambda command, **_: ran.append(command) or 0)
+    monkeypatch.setattr(installer, "install_kernels", lambda: ran.append("the GPU kernels for MatMul-free models"))
     assert installer.main(["--older-gpu"]) == 0
     python = installer.sys.executable
     assert ran == [
@@ -280,7 +281,10 @@ def test_the_installer_installs_in_order_and_stops_at_a_failure(installer, monke
         ["apt-get", "install", "-y", "-qq", "--no-install-recommends", "gcc"],
         [python, "-m", "pip", "install", "torch==2.14.1", "torchvision", "torchaudio", "--index-url", "https://download.pytorch.org/whl/cu126"],
         [python, "-m", "pip", "install", "-e", f"{ROOT}[dev]"],
-    ], "the PyTorch asked for goes in before the project, so pip keeps it"
+        "the GPU kernels for MatMul-free models",
+    ], "the PyTorch asked for goes in before the project, so pip keeps it; the kernels go in last, once PyTorch is there"
+    ran.clear()
+    assert installer.main(["--no-mmfreelm"]) == 0 and "the GPU kernels for MatMul-free models" not in ran
     assert "Ready. Commands are typed as:  python -m llmframework <command>" in capsys.readouterr().out
 
     ran.clear()
@@ -323,6 +327,7 @@ def test_a_clone_that_cannot_be_written_to_is_installed_from_a_copy(installer, m
     monkeypatch.setattr(installer.os, "access", lambda path, mode: False)
     monkeypatch.setattr(installer, "_needs_compiler", lambda: False)
     monkeypatch.setattr(installer.shutil, "copytree", lambda source, target, ignore=None: ran.append(("copy", source)))
+    monkeypatch.setattr(installer, "install_kernels", lambda: None)
     monkeypatch.setattr(installer.subprocess, "call", lambda command, **_: ran.append(command) or 0)
     assert installer.install(None)
     assert ran[0] == ("copy", ROOT) and ran[1][:4] == [installer.sys.executable, "-m", "pip", "install"]
@@ -333,3 +338,42 @@ def test_the_container_image_is_installed_by_the_same_script(installer):
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "RUN python /opt/llmframework/install.py" in dockerfile and "install.py /opt/llmframework/" in dockerfile
     assert "gcc 7zip" in dockerfile, "the image can read a .7z archive"
+
+
+def test_the_gpu_kernels_for_matmulfree_models_are_installed_where_they_can_run(installer):
+    """Q4: from their repository at one commit, after PyTorch, and on Windows with the Triton that PyTorch's version asks for."""
+    python = "python"
+    build = [[python, "-m", "pip", "install", "einops", "setuptools", "wheel"],
+             [python, "-m", "pip", "install", "--no-build-isolation", "--no-deps", installer.MMFREELM]]  # fmt: skip
+    assert installer.MMFREELM.startswith("git+https://github.com/ridgerchu/matmulfreellm@") and len(installer.MMFREELM.rsplit("@", 1)[1]) == 40
+    assert installer.kernel_steps(python, "linux", "2.14.1+cu126", None, True) == (build, None), "Linux: PyTorch brings Triton"
+    steps, why = installer.kernel_steps(python, "win32", "2.9.1+cu128", [8, 9], True)
+    assert why is None and steps == [[python, "-m", "pip", "install", "-U", "triton-windows>=3.5,<3.6"], *build]
+    assert installer.kernel_steps(python, "win32", "2.6.0", [7, 5], True)[0][0][-1] == "triton-windows>=3.2,<3.3"
+    assert installer.kernel_steps(python, "win32", "2.14.1+cu126", [8, 6], True)[0][0][-1] == "triton-windows>=3.10,<3.11"
+    for platform, version, capability, git, reason in (
+        ("win32", "2.14.1+cu126", [6, 1], True, "does not support a GTX 10-series card or older"),  # a GTX 1080 Ti
+        ("win32", "2.9.1+cu128", [7, 5], True, "only with PyTorch 2.6 or older"),  # an RTX 2080
+        ("win32", "2.16.0+cpu", None, True, "cannot use a GPU here"),
+        ("win32", "2.3.1", [8, 9], True, "PyTorch 2.4 or newer"),
+        ("darwin", "2.9.0", None, True, "Linux or Windows with an NVIDIA GPU"),
+        ("linux", "2.9.0", [8, 9], False, "git was not found"),
+    ):
+        assert installer.kernel_steps(python, platform, version, capability, git)[0] == []
+        assert reason in installer.kernel_steps(python, platform, version, capability, git)[1]
+
+
+def test_kernels_that_cannot_be_installed_never_fail_the_installation(installer, monkeypatch, capsys):
+    ran = []
+    monkeypatch.setattr(installer, "_needs_compiler", lambda: False)
+    monkeypatch.setattr(installer, "probe", lambda: {"found": {name: version for name, version in ALL.items() if name != "mmfreelm"}, "gpu": GPU})
+    monkeypatch.setattr(installer, "kernel_steps", lambda *_: ([["pip", "install", "kernels"], ["never", "reached"]], None))
+    monkeypatch.setattr(installer.subprocess, "call", lambda command, **_: ran.append(command) or (1 if command[-1] == "kernels" else 0))
+    assert installer.main([]) == 0, "everything a command needs is there"
+    assert ran[-1] == ["pip", "install", "kernels"], "it stops at the step that failed"
+    said = capsys.readouterr().out
+    assert "were not installed: the command above failed" in said and "trained by this project's own code" in said
+    assert "mmfreelm       not installed: needed for training a MatMul-free model faster on a GPU" in said and "Ready." in said
+
+    monkeypatch.setattr(installer, "kernel_steps", lambda *_: ([], "its kernels need Linux or Windows with an NVIDIA GPU"))
+    assert installer.main([]) == 0 and "were not installed: its kernels need Linux or Windows" in capsys.readouterr().out

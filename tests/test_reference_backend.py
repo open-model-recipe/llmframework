@@ -315,6 +315,23 @@ def test_a_checkpoint_with_no_declared_licence_is_not_allowed(world, base, pretr
         ReferenceBackend(device="cpu").export(pretrained.checkpoint, tmp_path / "bad", license="free for all")
 
 
+def test_a_licence_the_hub_lists_as_other_is_read_by_its_name_and_hidden_folders_are_not_the_model(base, tmp_path):
+    """M7, P5: `license: other` with `license_name: x` is LicenseRef-x; a download tool's notes do not change the revision."""
+    copied = tmp_path / "tiny-cats"
+    shutil.copytree(base.path, copied)
+    (copied / "README.md").write_text("---\nlicense: other\nlicense_name: some_research licence\n---\n", encoding="utf-8")
+    info = describe_directory(copied, "x")
+    assert info.license == "LicenseRef-some-research"
+    (copied / "README.md").write_text("---\nlicense: other\n---\n", encoding="utf-8")
+    assert describe_directory(copied, "x").license == "other", "no name: not a licence any allow-list can hold"
+    before = describe_directory(copied, "x").revision
+    (copied / ".cache" / "notes").mkdir(parents=True)
+    (copied / ".cache" / "notes" / "fetched").write_text("now", encoding="utf-8")
+    assert describe_directory(copied, "x").revision == before
+    (copied / ".gitattributes").write_text("* text", encoding="utf-8")
+    assert describe_directory(copied, "x").revision != before, "a file of the model's own folder still counts"
+
+
 def test_nothing_is_downloaded_unless_asked_for(world, base, monkeypatch, tmp_path):
     """A checkpoint that is not local is an error by default; with hub=True the pinned commit is fetched."""
     assert codes(lora_run, world, base, "offline", backend=ReferenceBackend(device="cpu")) == {"checkpoint_not_found"}

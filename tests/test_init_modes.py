@@ -218,6 +218,12 @@ def test_upcycling_an_moe_checkpoint_is_rejected(base_doc):
     assert "architecture_mismatch" in codes
 
 
+def test_a_checkpoint_may_have_room_for_more_tokens_than_its_tokenizer_uses_but_not_fewer(base_doc):
+    """Released models often keep spare rows in their embeddings."""
+    preflight(parse_recipe(base_doc), tokenizer=TokenizerInfo(TOKENIZER, 100000), checkpoint=checkpoint())
+    assert "vocab_mismatch" in blocked(base_doc, tokenizer=TokenizerInfo(TOKENIZER, 100279), ckpt=checkpoint())
+
+
 def test_scratch_vocab_must_match_the_tokenizer(scratch_doc):
     """P11"""
     assert "vocab_mismatch" in blocked(scratch_doc, tokenizer=TokenizerInfo(TOKENIZER, 50257))

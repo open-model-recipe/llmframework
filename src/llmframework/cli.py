@@ -23,7 +23,7 @@ from llmframework.census import BYTES_PER_TOKEN
 from llmframework import corpora
 from llmframework.ingest import CORPORA, DEFAULT_MAX_CHARS, FORMATS, IngestReport, Source, convert, record_text
 from llmframework.manifest import load_manifest
-from llmframework.recipe import Recipe, parse_recipe
+from llmframework.recipe import ROUTED_TRANSFORMS, Recipe, parse_recipe
 from llmframework.record import read_record
 from llmframework.run import Dataset, RecipeResult, run_recipe
 
@@ -201,6 +201,29 @@ def _describe(args: argparse.Namespace) -> int:
     return 0
 
 
+def _pack(args: argparse.Namespace) -> int:
+    source, out = Path(args.model), Path(args.out)
+    if not (source / "config.json").is_file():
+        raise ValueError(f"no model in {source}: a model is a folder with a config.json")
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ValueError(f"{out} already holds something: choose a new folder. A packed model is never written over")
+    from llmframework.backends import ternary_experts
+
+    sizes = ternary_experts.pack_model(source, out, args.precision)
+
+    def gib(count: int) -> str:
+        return f"{count / 2**30:.2f} GiB" if count >= 2**29 else f"{count / 2**20:.1f} MiB"
+
+    before, after = sizes["experts_before"] + sizes["rest_before"], sizes["experts_after"] + sizes["rest_after"]
+    print(f"Packed {source} into {out}.\n"
+          f"  experts:          {gib(sizes['experts_before'])} -> {gib(sizes['experts_after'])}  (two bits a weight)\n"
+          f"  the rest:         {gib(sizes['rest_before'])} -> {gib(sizes['rest_after'])}"
+          f"{'' if args.precision else '  (unchanged)'}\n"
+          f"  the whole model:  {gib(before)} -> {gib(after)}\n"
+          f"These are the sizes of the weights in memory. The packed model is for running, not for more training.")  # fmt: skip
+    return 0
+
+
 def _write_recipe(args: argparse.Namespace) -> int:
     from llmframework import template
     from llmframework.backends.reference import describe_directory, describe_tokenizer_file
@@ -231,7 +254,8 @@ def _write_recipe(args: argparse.Namespace) -> int:
     recipe = template.build(
         folders, checkpoint=checkpoint, tokenizer=tokenizer, name=args.name, method=args.method, max_seq_len=args.max_seq_len,
         batch_size=args.batch_size, max_gpu_hours=args.max_gpu_hours, moe=args.moe, d_model=args.d_model,
-        n_layers=args.n_layers, n_heads=args.n_heads,
+        n_layers=args.n_layers, n_heads=args.n_heads, matmulfree=args.matmulfree,
+        ternary_experts=args.ternary_experts,
     )  # fmt: skip
     if out.suffix.lower() == ".json":
         text = json.dumps(recipe, indent=2) + "\n"
@@ -247,8 +271,12 @@ def _write_recipe(args: argparse.Namespace) -> int:
     ordered = template.ordered_folders(folders)
     paths = {id(folder): given for folder, given in zip(folders, args.data)}
     what = f"adapting {checkpoint.id}" if checkpoint else "training a new model from scratch"
+    if recipe["init"].get("blueprint", {}).get("family") == "matmulfree" or (checkpoint and checkpoint.family == "matmulfree"):
+        what += ", a MatMul-free model (ternary weights, trained in full)"
     if args.moe:
         what += f", {'converted to' if checkpoint else 'as'} a mixture of {args.moe} experts"
+    if args.ternary_experts:
+        what += f", with {args.ternary_experts} ternary experts added to every layer (only they are trained)"
     lines = [f"Wrote {out}: {len(ordered)} stage(s), {what}.", ""]
     width = max(len(stage["name"]) for stage in recipe["stages"])
     for number, (stage, folder) in enumerate(zip(recipe["stages"], ordered), start=1):
@@ -338,7 +366,7 @@ def choose_backend(recipe: Recipe, stage_name: str, family: str | None, capabili
     transforms = [transform.get("kind") for transform in recipe.init.get("transforms") or ()]
     if recipe.mode == "scratch":
         family = recipe.init["blueprint"]["family"]
-    elif "moe_upcycle" in transforms:
+    elif ROUTED_TRANSFORMS & set(transforms):
         family = "moe"
     needs = {recipe.mode, family or "dense", stage_method(recipe, stage), stage.get("kind"), *transforms}
     from_blueprint = recipe.mode == "scratch" and recipe.start_of(stage_name) is None
@@ -550,11 +578,31 @@ def parser() -> argparse.ArgumentParser:
     four.add_argument("--moe", type=int, metavar="EXPERTS",
                       help="a mixture-of-experts model with this many experts: a new one with --tokenizer, or the "
                            "checkpoint converted to one")  # fmt: skip
+    four.add_argument("--ternary-experts", type=int, metavar="EXPERTS",
+                      help="with --checkpoint: add this many ternary experts beside every layer's MLP, and train them alone")
+    four.add_argument("--matmulfree", action="store_true",
+                      help="with --tokenizer: the new model is a MatMul-free one (ternary weights, no attention)")
     four.add_argument("--d-model", type=int, default=512, metavar="N", help="a new model's width (default 512)")
     four.add_argument("--n-layers", type=int, default=8, metavar="N", help="a new model's depth (default 8)")
     four.add_argument("--n-heads", type=int, default=8, metavar="N", help="a new model's attention heads (default 8)")
     four.add_argument("--out", default="recipe.yaml", metavar="FILE", help="the file to write (default recipe.yaml; .json writes JSON)")
     four.set_defaults(run=_write_recipe)
+
+    five = commands.add_parser(
+        "pack",
+        help="write a model with ternary experts for running, its experts stored as two bits a weight",
+        description="Write a finished model with ternary experts for running. Its experts are stored as the three "
+                    "values they compute with, two bits a weight, and the packed model computes from those: an expert "
+                    "then takes an eighth of the memory it takes at 16 bits. Everything else is stored as it is, or in "
+                    "--precision. The packed model computes what the model it was made from computes, and cannot be "
+                    "trained further: keep the model it was packed from.",
+    )  # fmt: skip
+    five.add_argument("model", help="the model's folder: the export of a run whose recipe added ternary experts")
+    five.add_argument("--out", required=True, help="the folder to write the packed model to; it must be new or empty")
+    five.add_argument("--precision", choices=("float32", "float16", "bfloat16"),
+                      help="store everything but the experts in this precision (default: as it is). The reference backend "
+                           "writes float32: float16 or bfloat16 halves that")  # fmt: skip
+    five.set_defaults(run=_pack)
 
     three = commands.add_parser(
         "train",

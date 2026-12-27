@@ -70,12 +70,16 @@ src/llmframework/
   gates.py           promotion gates
   backends/
     base.py          Backend protocol, capabilities, events (pure)
-    reference.py     transformers + PEFT on one device, dense and MoE, and the dense-to-MoE conversion
+    reference.py     transformers + PEFT on one device: dense, MoE and MatMul-free models, and the dense-to-MoE conversion
+    matmulfree.py    the MatMul-free model in plain PyTorch, and the choice between it and the authors' GPU kernels
+    ternary_experts.py  ternary routed experts beside a dense model's MLPs, and the packed form of the result
     llamafactory.py  LLaMA-Factory (a dependency), started as a separate program through its command line
     (axolotl.py, open_instruct.py, olmo_core.py, torchtitan.py: not started)
 scripts/
   gpu_check.py       checks the benchmark's extrapolation and the reference backend on a GPU
   llamafactory_check.py  checks the LLaMA-Factory backend against the real engine, on a CPU or a GPU
+  matmulfree_check.py    says whose code trains a MatMul-free model here, and compares and times the two
+  ternary_experts_check.py  adds ternary experts to a model of its own, trains, packs and measures memory
 tests/
   conftest.py                 shared fixtures (documents, fake manifests, a tiny PDF)
   test_manifest.py            M1–M6
@@ -99,6 +103,8 @@ tests/
   test_run.py                 A1–A3, B1–B8, with a scripted backend
   test_stage_data.py          D7, C7: data per stage, and where a stage starts
   test_moe.py                 S4, S6, P19: mixture-of-experts models and the dense-to-MoE conversion, for real
+  test_matmulfree.py          Q1–Q5: MatMul-free models, their layers, checkpoints, kernels and recipes, for real
+  test_ternary_experts.py     X1–X6: ternary experts on each architecture, trained by the backend, and packed
   test_ingest_split.py        I15–I17: long documents split, PDF text cleaned, badly read files named
   test_corpora.py             I18–I20: a Stack Exchange dump, Project Gutenberg texts, the documentation of repositories
   test_template.py            W1–W5: the recipe command, and install.py
@@ -185,6 +191,9 @@ Done:
 11. Mixture-of-experts models on the reference backend, and converting a dense checkpoint
     to one (`moe_upcycle`).
 12. The command line (`convert`, `describe`, `train`) and a container image for it.
+13. MatMul-free models (`backends/matmulfree`) as a third family on the reference backend.
+14. Ternary routed experts added to a dense checkpoint (`backends/ternary_experts`), and the
+    `pack` command that writes the result for running.
 
 Still to do:
 
