@@ -587,11 +587,20 @@ class ReferenceBackend:
                 chosen = {key: transform.get(key, default) for key, default in ternary_experts.DEFAULTS.items()}
                 model["ternary_experts"] = {"experts": transform.get("experts"), **chosen,
                                             "router_start_batches": ternary_experts.ROUTER_START_BATCHES}
+                if "layers" in transform:  # only some layers get experts: recorded only when it is said
+                    model["ternary_experts"]["layers"] = transform["layers"]
+                    trouble = ternary_experts.layers_problem(transform["layers"], config.get("num_hidden_layers"))
+                    if trouble and not any("layers" in said for _, said in problems):
+                        problems.append(("invalid_param", "ternary_experts." + trouble))
                 if chosen["init"] == "zero":  # the converted model computes what the dense one did
                     model["ternary_experts"]["tolerance"] = UPCYCLE_TOLERANCE
                 with_experts = True
             if config.get("model_type") == _TERNARY_EXPERTS_TYPE:
                 with_experts = True
+                if config.get("routers_started") is False and origin is None:  # X7: upcycled, and not trained yet
+                    from llmframework.backends import ternary_experts
+
+                    model["router_start_batches"] = ternary_experts.ROUTER_START_BATCHES
                 if config.get("packed"):  # X6
                     problems.append(("unsupported_stage",
                                      "this model is packed for running: its experts are stored as the ternary values "
@@ -730,6 +739,7 @@ class ReferenceBackend:
                     model = ternary_experts.add_experts(
                         model, experts=adding["experts"], top_k=adding["top_k"], init=adding["init"],
                         router_aux_loss_coef=adding["router_aux_loss_coef"], seed=settings["seed"],
+                        layers=adding.get("layers"),
                     )  # fmt: skip
                 except ValueError as error:
                     raise BackendError(f"ternary_experts: the checkpoint cannot be given experts: {error}",
@@ -812,13 +822,16 @@ class ReferenceBackend:
         encoder = _Encoder(self._tokenizer_path(recipe))
         device = self._torch_device(torch)
         model = self._model(recipe, settings, start.checkpoint, trainable=True, origin=origin).to(device)
-        if settings["model"].get("ternary_experts") and start.checkpoint is None:  # X2: routers that are new
+        # X2: routers that are new, added by this stage or by `upcycle` before any training (X7).
+        batches = (settings["model"].get("ternary_experts") or settings["model"]).get("router_start_batches")
+        if batches and start.checkpoint is None:
             from llmframework.backends import ternary_experts
 
             ternary_experts.centre_routers(model, (
                 self._collate(torch, device, encoder, data.records(step), settings["max_seq_len"])[0]
-                for step in range(min(settings["model"]["ternary_experts"]["router_start_batches"], total_steps))
+                for step in range(min(batches, total_steps))
             ))  # fmt: skip
+            model.config.routers_started = True
         # What this stage's checkpoints are built on, written into each of them for export.
         base = None
         if origin is not None:

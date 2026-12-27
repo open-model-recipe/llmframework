@@ -5,6 +5,7 @@
     python install.py --torch "..."   with the PyTorch you name, written as pip would be given it
     python install.py --check         only check; install nothing
     python install.py --no-mmfreelm   without the GPU kernels for MatMul-free models
+    python install.py --venv DIR      into a new Python environment in DIR, made for it (with any option above)
 
 Run it once, with the Python you will use, from anywhere. It installs into that Python:
 this project; the training engine (LLaMA-Factory) with PyTorch, transformers and PEFT;
@@ -18,6 +19,11 @@ depends on them: without them such a model is trained by this project's own code
 
 It ends by checking each part and whether PyTorch can use a GPU, and exits with 0 only if
 every command can run. After that a command is `python -m llmframework <command>`.
+
+On Windows, a Python whose packages go into a very long folder (the Microsoft Store's
+does) cannot hold PyTorch: Windows allows a path 260 characters. The script says so
+before it downloads anything; `--venv C:\\llmvenv` then installs into an environment in
+a short path, whose Python is `C:\\llmvenv\\Scripts\\python`.
 """
 
 from __future__ import annotations
@@ -169,6 +175,78 @@ def install_kernels() -> None:
               f"Nothing else needs them: such a model is then trained by this project's own code, more slowly.", flush=True)  # fmt: skip
 
 
+# The longest path among PyTorch's files, below the folder packages are installed into.
+LONGEST_FILE = len(r"torch\include\ATen\native\transformers\cuda\mem_eff_attention\iterators"
+                   r"\predicated_tile_access_iterator_residual_last.h") + 10  # and a little for other packages
+WINDOWS_PATH = 259  # the characters of a path, where long paths are not turned on
+
+
+def _writable(folder: str) -> bool:
+    try:
+        with tempfile.TemporaryFile(dir=folder):
+            return True
+    except OSError:
+        return False
+
+
+def packages_folder() -> str:
+    """Where pip puts what this Python installs: its own folder, or the user's if that one cannot be written."""
+    import site
+    import sysconfig
+
+    own = sysconfig.get_paths()["purelib"]
+    return own if sys.prefix != sys.base_prefix or _writable(own) else site.getusersitepackages()
+
+
+def long_paths() -> bool:
+    """Whether Windows has been told to allow paths longer than 260 characters."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\FileSystem") as key:
+            return bool(winreg.QueryValueEx(key, "LongPathsEnabled")[0])
+    except (ImportError, OSError):
+        return False
+
+
+def too_long(folder: str, *, windows: bool, long_paths: bool) -> bool:
+    """Whether PyTorch's files would not fit below ``folder``."""
+    return windows and not long_paths and len(folder) + 1 + LONGEST_FILE > WINDOWS_PATH
+
+
+def too_long_message(folder: str, options: list[str]) -> str:
+    again = " ".join(["python install.py", *options, "--venv C:\\llmvenv"])
+    return (
+        "This Python installs packages into a folder whose path is too long for Windows:\n"
+        f"    {folder}   ({len(folder)} characters)\n"
+        "PyTorch has files that would not fit in the 260 characters Windows allows a path, so the\n"
+        "installation would stop part-way. Nothing was installed. Install into a Python environment\n"
+        "in a short path instead, which this makes for you:\n\n"
+        f"    {again}\n\n"
+        "and then run commands with that environment's Python:\n\n"
+        "    C:\\llmvenv\\Scripts\\python -m llmframework <command>\n\n"
+        "(The other way is to turn on long paths in Windows, as an administrator:\n"
+        "https://pip.pypa.io/warnings/enable-long-paths)"
+    )
+
+
+def environment_python(folder: str, windows: bool) -> Path:
+    return Path(folder) / ("Scripts/python.exe" if windows else "bin/python")
+
+
+def install_into(folder: str, options: list[str]) -> int:
+    """Make a Python environment in ``folder`` if there is none, and run this script with its Python."""
+    python = environment_python(folder, os.name == "nt")
+    if not python.is_file():
+        print(f"Making a Python environment in {folder}", flush=True)
+        if subprocess.call([sys.executable, "-m", "venv", folder]) != 0 or not python.is_file():
+            print(f"\nA Python environment could not be made in {folder}.", flush=True)
+            return 1
+    status = subprocess.call([str(python), str(HERE / "install.py"), *options])
+    print(f"\nThis was installed into {folder}. Run commands with its Python:\n    {python} -m llmframework <command>", flush=True)
+    return status
+
+
 def _needs_compiler() -> bool:
     """In a bare Linux container: no C compiler, and the means to install one."""
     return (sys.platform.startswith("linux") and shutil.which("gcc") is None and shutil.which("apt-get") is not None
@@ -239,7 +317,7 @@ def report(state: dict, compiler: bool, linux: bool) -> tuple[str, bool]:
     if missing:
         lines.append(f"Not ready: {', '.join(missing)} missing. Run `python install.py` again and read what pip prints.")
     else:
-        lines.append("Ready. Commands are typed as:  python -m llmframework <command>   (fetch, convert, recipe, train, pack, describe)")
+        lines.append("Ready. Commands are typed as:  python -m llmframework <command>   (fetch, convert, recipe, train, upcycle, pack, describe)")
     return "\n".join(lines), not missing
 
 
@@ -248,9 +326,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"llmframework needs Python 3.11 or newer; this is {sys.version.split()[0]}.")
         return 2
     arguments = list(sys.argv[1:] if argv is None else argv)
-    torch, check_only, kernels = None, False, True
+    torch, check_only, kernels, venv = None, False, True, None
+    given: list[str] = []  # the options as typed, without --venv
     while arguments:
         option = arguments.pop(0)
+        if option == "--venv" and arguments:
+            venv = arguments.pop(0)
+            continue
+        given += [option, f'"{arguments[0]}"'] if option == "--torch" and arguments else [option]
         if option == "--older-gpu":
             torch = OLDER_GPU
         elif option == "--check":
@@ -262,8 +345,15 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(__doc__)
             return 0 if option in ("-h", "--help") else 2
-    if not check_only and not install(torch, kernels):
-        return 1
+    if venv is not None:
+        return install_into(venv, [word.strip('"') for word in given])
+    if not check_only:
+        folder = packages_folder()
+        if too_long(folder, windows=os.name == "nt", long_paths=long_paths()):
+            print(too_long_message(folder, given))
+            return 2
+        if not install(torch, kernels):
+            return 1
     text, ready = report(probe(), shutil.which("gcc") is not None or shutil.which("cc") is not None, sys.platform.startswith("linux"))
     print(text)
     return 0 if ready else 1

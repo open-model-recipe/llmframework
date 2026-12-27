@@ -1,12 +1,21 @@
 # llmframework — specification
 
-**Version 0.17.** Everything described here is implemented and tested unless it says
+**Version 0.18.** Everything described here is implemented and tested unless it says
 otherwise. Not implemented: backends other than the reference and LLaMA-Factory backends
 (§12), the `depth_upscale` transform, and a command for estimating (§2.1).
 
 The README is where to start: it shows how to install, convert data, write a recipe and
 train, and which stages and methods to choose; `WALKTHROUGHS.md` has a complete example
 for each way of training. This document is the rules.
+
+## What changed from v0.17
+
+1. **Experts beside some layers only** (§3.5, `X1`): a `ternary_experts` transform may
+   name the `layers` that get experts; `recipe --expert-layers` writes it.
+2. **An `upcycle` command** (§2.1, `X7`) writes a dense checkpoint as a model with
+   ternary experts without training it, a weight at a time.
+3. **A missing library** is reported by name with how to install it, not as a traceback
+   (§2.1).
 
 ## What changed from v0.16
 
@@ -236,7 +245,7 @@ it is named, with how to install it, and no traceback is printed.
   never written over.
 - `fetch github --top N [--language NAME] [--topic NAME] [--min-stars N] [--license ID[,ID]]... [--max-mb N] [--held-out-every N] [--list]`:
   downloads raw data into the raw folders (§2.2).
-- `recipe --data DIR... (--checkpoint [NAME=]DIR | --tokenizer FILE) [--eval DIR...] [--name NAME] [--method lora|qlora|full] [--max-seq-len N] [--batch-size N] [--max-gpu-hours H] [--moe EXPERTS] [--ternary-experts EXPERTS] [--matmulfree] [--d-model N] [--n-layers N] [--n-heads N] [--out FILE]`:
+- `recipe --data DIR... (--checkpoint [NAME=]DIR | --tokenizer FILE) [--eval DIR...] [--name NAME] [--method lora|qlora|full] [--max-seq-len N] [--batch-size N] [--max-gpu-hours H] [--moe EXPERTS] [--ternary-experts EXPERTS] [--expert-layers LAYERS] [--matmulfree] [--d-model N] [--n-layers N] [--n-heads N] [--out FILE]`:
   writes a recipe (YAML, or JSON if `FILE` ends in `.json`; default `recipe.yaml`) and
   prints its stages and the `train` command for it.
   - `W1` There is one stage for each `--data` folder, by the kind of its records: text
@@ -259,6 +268,9 @@ it is named, with how to install it, and no traceback is printed.
 - `describe PATH [--name NAME]`: the values a recipe pins for a checkpoint directory
   (revision, tokenizer hash, architecture hash) or for a `tokenizer.json` (hash and
   vocabulary size), printed as the recipe's `init` block.
+- `upcycle MODEL --experts N --out DIR [--layers LAYERS] [--top-k K] [--init zero|copy] [--seed N] [--pack] [--precision float32|float16|bfloat16]`:
+  writes a dense model as one with ternary experts, without training it (`X7`). `DIR`
+  must be new or empty.
 - `pack MODEL --out DIR [--precision float32|float16|bfloat16]`: writes a model with
   ternary experts for running (`X6`). `DIR` must be new or empty.
 
@@ -455,8 +467,13 @@ The layer of Wang et al., "MoTE: Mixture of Ternary Experts for Memory-efficient
 Multimodal Models" (2025), added to a dense checkpoint by the `ternary_experts`
 transform. The result is of the `moe` family.
 
-- `X1` **The layer.** Every layer's MLP is kept and every token goes through it. Beside
-  it are a router (a linear layer without bias, full precision, reading the MLP's input)
+- `X1` **The layer.** Every layer's MLP is kept and every token goes through it. The
+  transform's `layers` (a list of layers numbered from 0, each once; absent: every
+  layer) says which layers are also given experts; a layer it does not name is left as
+  it was. A list that is empty, repeats a layer or names one the model does not have is
+  `invalid_param`, and a rendered config records `layers` only when the transform has
+  it. Beside the MLP of each such layer
+  are a router (a linear layer without bias, full precision, reading the MLP's input)
   and `experts` experts, each a gated MLP of the layer's MLP's shape and activation
   (`down(act(gate(x)) * up(x))`) whose three matrices are computed with as ternary
   weights (each weight divided by the matrix's mean absolute weight, rounded and limited
@@ -507,6 +524,21 @@ transform. The result is of the `moe` family.
   `trainable: experts` and a learning rate of 1e-4 (the one reported for the paper's
   experts; not tuned here). It is refused with `--tokenizer`, with `--moe`, for a
   checkpoint that is not dense, and with data that would make a `dpo` or `kto` stage.
+- `X7` **Upcycled without training.** `upcycle` writes a dense checkpoint as a model
+  with ternary experts from its files alone. The result MUST hold exactly the weights
+  `X2` makes of that checkpoint with the same `experts`, `top_k`, `init`, `layers` and
+  seed: the model's own weights as stored, the routers as drawn, the experts in 32 bits;
+  or, with `--pack`, exactly what `X6` makes of that. `init` defaults to `zero` here,
+  since nothing trains the experts: the result then computes what the checkpoint
+  computes. The weights are read one at a time and written in files of at most 2 GiB,
+  so the memory needed is one file's, not the model's. A checkpoint `X1` would refuse
+  (an architecture not listed, an MLP with biases, layers not laid out as blocks with a
+  gated MLP, one that already has experts) is refused before anything is written. The
+  result records that its routers have not been started (`routers_started: false`); the
+  first stage trained from it centres them as `X2` does, records
+  `router_start_batches`, and the checkpoints it writes no longer carry the mark. A
+  packed result is loaded before the command reports success; an unpacked one is not,
+  as that would need the model's memory.
 - `X6` **Packed, for running.** `pack` writes a model in which each expert matrix is
   stored as its ternary values, two bits each and four to a byte, and one scale;
   everything else is stored as it is, or in `--precision`. A packed model computes from

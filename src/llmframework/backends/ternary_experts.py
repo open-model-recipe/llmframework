@@ -34,9 +34,11 @@ This module imports PyTorch: import it only where a model is needed.
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -53,7 +55,8 @@ INITS = ("copy", "zero")
 # What a ``ternary_experts`` transform may say besides its kind and acknowledgement, with defaults.
 # One expert a token and a balance weight of 0.01 are the paper's.
 DEFAULTS: Mapping[str, Any] = {"top_k": 1, "init": "copy", "router_aux_loss_coef": 0.01}
-FIELDS = frozenset({"kind", "acknowledge", "experts", *DEFAULTS})
+# ``layers`` is which layers get experts (numbered from 0): absent, every layer.
+FIELDS = frozenset({"kind", "acknowledge", "experts", "layers", *DEFAULTS})
 # The three matrices of the gated MLP the experts are shaped after.
 PARTS = ("gate_proj", "up_proj", "down_proj")
 # Architectures whose layers are known to have that MLP: for each, a small model has been
@@ -63,6 +66,9 @@ SUPPORTED = ("llama", "mistral", "ministral", "qwen2", "qwen3", "gemma", "gemma2
 INITIALIZER_RANGE = 0.02
 PRECISIONS = ("float32", "float16", "bfloat16")  # what the full-precision parts of a packed model may be stored in
 WEIGHT_FILE = "model.safetensors"
+INDEX_FILE = "model.safetensors.index.json"
+SHARD_BYTES = 2 << 30  # the most one weight file of a model written by ``upcycle_checkpoint`` holds
+_MLP_WEIGHT = re.compile(r"^(?P<stem>.+\.layers\.(?P<layer>\d+)\.mlp)\.(?P<part>gate_proj|up_proj|down_proj)\.(?P<what>weight|bias)$")
 
 
 def is_ternary_experts(directory: str | Path) -> bool:
@@ -86,6 +92,44 @@ def config_problem(config: Mapping[str, Any]) -> str | None:
     return None
 
 
+def layers_problem(layers: Any, count: int | None = None) -> str | None:
+    """Why ``layers`` cannot say which of a model's ``count`` layers get experts, or None if it can."""
+    whole = isinstance(layers, (list, tuple)) and all(isinstance(index, int) and not isinstance(index, bool) for index in layers)
+    if not whole or not layers or len(set(layers)) != len(layers) or min(layers) < 0:
+        return "layers is a list of the layers to give experts, numbered from 0, each named once: such as [20, 21, 22, 23]"
+    if count is not None and max(layers) >= count:
+        return f"layers names layer {max(layers)}, and the model's layers are numbered 0 to {count - 1}"
+    return None
+
+
+def layer_choice(text: str, count: int) -> list[int] | None:
+    """The layers a command line names, of a model with ``count``: ``all`` (None),
+    ``last:N``, ``first:N``, or numbers and ranges such as ``0,4,8`` or ``20-27``."""
+    text = text.strip().lower()
+    if text == "all":
+        return None
+    try:
+        if text.startswith(("last:", "first:")):
+            end, amount = text.split(":", 1)
+            if not 1 <= int(amount) <= count:
+                raise ValueError
+            chosen = list(range(count - int(amount), count)) if end == "last" else list(range(int(amount)))
+        else:
+            chosen = []
+            for piece in text.split(","):
+                first, _, last = piece.partition("-")
+                chosen += list(range(int(first), int(last or first) + 1))
+            if not chosen:
+                raise ValueError
+    except ValueError:
+        raise ValueError(f"layers: {text!r} is not all, last:N, first:N, or numbers and ranges such as 0,4,8 or 20-27 "
+                         f"(the model has {count} layers, numbered from 0)") from None  # fmt: skip
+    trouble = layers_problem(chosen, count)
+    if trouble:
+        raise ValueError(trouble)
+    return chosen
+
+
 def transform_problems(transform: Mapping[str, Any]) -> list[tuple[str, str]]:
     """What is wrong with a ``ternary_experts`` transform, as (code, message) pairs."""
     problems = [("unknown_param", f"ternary_experts.{key} is not a setting of the reference backend")
@@ -99,6 +143,8 @@ def transform_problems(transform: Mapping[str, Any]) -> list[tuple[str, str]]:
     coef = transform.get("router_aux_loss_coef", DEFAULTS["router_aux_loss_coef"])
     if isinstance(coef, bool) or not isinstance(coef, (int, float)) or not coef >= 0 or coef == float("inf"):
         problems.append(("invalid_param", f"ternary_experts.router_aux_loss_coef: {coef!r} is not usable"))
+    if "layers" in transform and layers_problem(transform["layers"]):
+        problems.append(("invalid_param", "ternary_experts." + layers_problem(transform["layers"])))
     return problems
 
 
@@ -256,9 +302,15 @@ class TernaryExpertsConfig(PretrainedConfig):
         output_router_logits: bool = False,
         packed: bool = False,
         precision: str | None = None,
+        expert_layers: Sequence[int] | None = None,
+        routers_started: bool = True,
         **kwargs: Any,
     ):
         self.base = dict(base or {})
+        self.expert_layers = None if expert_layers is None else sorted(expert_layers)  # the layers with experts: None, all
+        # False for a model made by ``upcycle_checkpoint`` and not trained yet: its routers
+        # are as drawn, and training starts by centring them (X2).
+        self.routers_started = routers_started
         self.packed = packed  # the experts are stored as two bits a weight: a model for running (``pack_model``)
         self.precision = precision  # of a packed model: what its full-precision parts are stored in
         self.num_local_experts = num_local_experts
@@ -298,7 +350,12 @@ class TernaryExpertsForCausalLM(PreTrainedModel):
             base = AutoModelForCausalLM.from_config(CONFIG_MAPPING[inner.pop("model_type")].from_dict(inner))
         self.base = base
         routed = []
-        for layer in _layers(base):
+        layers = _layers(base)
+        if config.expert_layers is not None and layers_problem(config.expert_layers, len(layers)):
+            raise ValueError(layers_problem(config.expert_layers, len(layers)))
+        for index, layer in enumerate(layers):
+            if config.expert_layers is not None and index not in config.expert_layers:
+                continue
             trouble = mlp_problem(layer.mlp, compute=False)
             if trouble:
                 raise ValueError(trouble)
@@ -333,9 +390,11 @@ class TernaryExpertsForCausalLM(PreTrainedModel):
 
 
 def add_experts(dense: nn.Module, *, experts: int, top_k: int = 1, init: str = "copy",
-                router_aux_loss_coef: float = 0.01, seed: int = 0) -> TernaryExpertsForCausalLM:  # fmt: skip
-    """``dense`` with ternary experts beside every layer's MLP. ``dense`` itself becomes
-    part of the result and must not be used on its own afterwards.
+                router_aux_loss_coef: float = 0.01, seed: int = 0,
+                layers: Sequence[int] | None = None) -> TernaryExpertsForCausalLM:  # fmt: skip
+    """``dense`` with ternary experts beside every layer's MLP, or beside the MLP of each
+    of ``layers`` (numbered from 0). ``dense`` itself becomes part of the result and must
+    not be used on its own afterwards.
 
     Every expert starts as a copy of its layer's MLP. With ``init="zero"`` its output
     matrix is then set to zero, so the result computes what ``dense`` computed. The
@@ -347,7 +406,7 @@ def add_experts(dense: nn.Module, *, experts: int, top_k: int = 1, init: str = "
         if trouble:
             raise ValueError(trouble)
     config = TernaryExpertsConfig(base=dense.config.to_dict(), num_local_experts=experts, num_experts_per_tok=top_k,
-                                  router_aux_loss_coef=router_aux_loss_coef)  # fmt: skip
+                                  router_aux_loss_coef=router_aux_loss_coef, expert_layers=layers)  # fmt: skip
     model = TernaryExpertsForCausalLM(config, base=dense)
     generator = torch.Generator().manual_seed(seed)
     with torch.no_grad():
@@ -463,20 +522,173 @@ def pack_model(source: str | Path, out_dir: str | Path, precision: str | None = 
     for name, tensor in state.items():
         if tensor.is_floating_point() and tensor.dtype != getattr(torch, stored):
             state[name] = tensor.to(getattr(torch, stored))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _packed_config(described, stored).save_pretrained(str(out_dir))
+    save_file({name: tensor.contiguous() for name, tensor in state.items()}, str(out_dir / WEIGHT_FILE), metadata={"format": "pt"})
+    _copy_the_rest(source, out_dir)
+    del state
+    load_model(out_dir)  # a packed model is not left behind unless it loads
+    return sizes
+
+
+def _packed_config(described: Mapping[str, Any], stored: str) -> TernaryExpertsConfig:
+    """The configuration of a packed model whose full-precision parts are all in ``stored``."""
     described = {**described, "dtype": stored, "base": {**described["base"], "dtype": stored}}
     described.pop("torch_dtype", None)
     described["base"].pop("torch_dtype", None)
     config = TernaryExpertsConfig.from_dict({**described, "packed": True, "precision": stored})
     config.architectures = [TernaryExpertsForCausalLM.__name__]
-    out_dir.mkdir(parents=True, exist_ok=True)
-    config.save_pretrained(str(out_dir))
-    save_file({name: tensor.contiguous() for name, tensor in state.items()}, str(out_dir / WEIGHT_FILE), metadata={"format": "pt"})
-    for file in source.iterdir():  # the tokenizer, the model card and whatever else describes the model
-        weights = file.suffix in (".safetensors", ".bin", ".pt") or file.name in ("config.json", "model.safetensors.index.json")
+    return config
+
+
+def _copy_the_rest(source: Path, out_dir: Path) -> None:
+    """The tokenizer, the model card and whatever else describes the model: every file but its weights and config."""
+    for file in source.iterdir():
+        weights = file.suffix in (".safetensors", ".bin", ".pt") or file.name in ("config.json", INDEX_FILE)
         if file.is_file() and not weights:
             shutil.copyfile(file, out_dir / file.name)
-    del state
-    load_model(out_dir)  # a packed model is not left behind unless it loads
+
+
+class _WeightFiles:
+    """Writes weights to safetensors files of at most ``limit`` bytes, as they are given:
+    what is held in memory is never more than one file's worth."""
+
+    def __init__(self, out_dir: Path, limit: int):
+        self.out_dir, self.limit = out_dir, limit
+        self.pending: dict[str, Any] = {}
+        self.size = self.total = 0
+        self.files: list[list[str]] = []  # the names in each file written
+
+    def add(self, name: str, tensor) -> int:
+        size = tensor.numel() * tensor.element_size()
+        if self.pending and self.size + size > self.limit:
+            self.flush()
+        self.pending[name] = tensor
+        self.size += size
+        self.total += size
+        return size
+
+    def flush(self) -> None:
+        from safetensors.torch import save_file
+
+        if self.pending:
+            save_file({name: tensor.contiguous() for name, tensor in self.pending.items()},
+                      str(self.out_dir / f"part-{len(self.files):05d}.safetensors"), metadata={"format": "pt"})  # fmt: skip
+            self.files.append(list(self.pending))
+            self.pending, self.size = {}, 0
+
+    def close(self) -> int:
+        """Give the files the names ``transformers`` reads them by. Returns how many there are."""
+        self.flush()
+        if len(self.files) == 1:
+            os.replace(self.out_dir / "part-00000.safetensors", self.out_dir / WEIGHT_FILE)
+            return 1
+        where = {}
+        for index, names in enumerate(self.files):
+            file = f"model-{index + 1:05d}-of-{len(self.files):05d}.safetensors"
+            os.replace(self.out_dir / f"part-{index:05d}.safetensors", self.out_dir / file)
+            where.update(dict.fromkeys(names, file))
+        index = {"metadata": {"total_size": self.total}, "weight_map": dict(sorted(where.items()))}
+        (self.out_dir / INDEX_FILE).write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
+        return len(self.files)
+
+
+def upcycle_checkpoint(source: str | Path, out_dir: str | Path, *, experts: int, top_k: int = 1, init: str = "zero",
+                       router_aux_loss_coef: float = 0.01, seed: int = 0, layers: Sequence[int] | None = None,
+                       packed: bool = False, precision: str | None = None,
+                       shard_bytes: int = SHARD_BYTES) -> dict[str, Any]:  # fmt: skip
+    """Write the dense checkpoint in ``source`` to ``out_dir`` as a model with ternary
+    experts, without training it and without loading it (X7).
+
+    The result holds what ``add_experts`` makes of the same checkpoint, with the same
+    arguments: the model's own weights as they are stored, a router for each layer given
+    experts (drawn from ``seed``), and experts that are copies of their layer's MLP, with
+    ``init="zero"`` (the default here) their output matrices at zero, so the model computes
+    what the checkpoint computes. ``packed`` writes the experts as two bits a weight, for
+    running; otherwise they are written in 32 bits, for training.
+
+    The weights are read one at a time and written a file at a time, so this needs the
+    memory of one weight file (``shard_bytes``), not of the model. Returns the bytes the
+    experts and the rest take as stored, the layers given experts, and the number of files."""
+    from safetensors import safe_open
+
+    source, out_dir = Path(source), Path(out_dir)
+    try:
+        described = json.loads((source / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ValueError(f"no model in {source}: a model is a folder with a config.json") from None
+    transform = {"experts": experts, "top_k": top_k, "init": init, "router_aux_loss_coef": router_aux_loss_coef}
+    troubles = [config_problem(described)] + [said for _, said in transform_problems(transform)]
+    if precision is not None and (not packed or precision not in PRECISIONS):
+        troubles.append(f"a precision is for a packed model, and is one of {', '.join(PRECISIONS)}")
+    files = sorted(source.glob("*.safetensors"))
+    if not files:
+        troubles.append(f"{source} holds no weights in the safetensors format")
+    if any(troubles):
+        raise ValueError(next(said for said in troubles if said))
+
+    # What is there, before anything is written: every layer's MLP, and nothing a ternary expert has no place for.
+    found: dict[int, dict[str, tuple[str, list[int]]]] = {}
+    for file in files:
+        with safe_open(str(file), framework="pt") as weights:
+            for name in weights.keys():
+                match = _MLP_WEIGHT.match(name)
+                if match and match["what"] == "bias":
+                    raise ValueError(f"its MLP's {match['part']} has a bias, which a ternary expert has no place for")
+                if match:
+                    found.setdefault(int(match["layer"]), {})[match["part"]] = (match["stem"], weights.get_slice(name).get_shape())
+    count = described.get("num_hidden_layers")
+    if not found or sorted(found) != list(range(count or len(found))) or any(set(parts) != set(PARTS) for parts in found.values()):
+        raise ValueError("its layers are not laid out as a list of blocks with a gated MLP each (gate_proj, up_proj, down_proj)")
+    if layers is not None and layers_problem(list(layers), len(found)):
+        raise ValueError(layers_problem(list(layers), len(found)))
+    chosen = sorted(found) if layers is None else sorted(layers)
+    stored = precision or str(_stored_precision(source) or torch.float32).rsplit(".", 1)[-1]
+    kind = getattr(torch, stored)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    writer = _WeightFiles(out_dir, shard_bytes)
+    sizes: dict[str, Any] = {"experts": 0, "rest": 0}
+    generator = torch.Generator().manual_seed(seed)
+    for layer in chosen:  # in the order ``add_experts`` draws them, so the same seed gives the same routers
+        stem, shape = found[layer]["gate_proj"]
+        drawn = torch.randn((experts, shape[1]), generator=generator) * INITIALIZER_RANGE
+        sizes["rest"] += writer.add(f"base.{stem}.router.weight", drawn.to(kind) if packed else drawn)
+    for file in files:
+        with safe_open(str(file), framework="pt") as weights:
+            for name in sorted(weights.keys()):
+                tensor = weights.get_tensor(name)
+                match = _MLP_WEIGHT.match(name)
+                own = tensor.to(kind) if packed and tensor.is_floating_point() else tensor
+                if not match or int(match["layer"]) not in chosen:
+                    sizes["rest"] += writer.add("base." + name, own)
+                    continue
+                stem, part = match["stem"], match["part"]
+                sizes["rest"] += writer.add(f"base.{stem}.shared.{part}.weight", own)
+                start = tensor.float()
+                if init == "zero" and part == "down_proj":
+                    start = torch.zeros_like(start)
+                if packed:
+                    codes, scale = pack_ternary(start)
+                    scale = scale.to(kind)
+                for expert in range(experts):  # each its own copy: a weight file holds no tensor twice
+                    if packed:
+                        sizes["experts"] += writer.add(f"base.{stem}.experts.{expert}.{part}.packed", codes.clone())
+                        sizes["experts"] += writer.add(f"base.{stem}.experts.{expert}.{part}.scale", scale.clone())
+                    else:
+                        sizes["experts"] += writer.add(f"base.{stem}.experts.{expert}.{part}.weight", start.clone())
+    sizes["files"] = writer.close()
+    sizes["layers"] = chosen
+
+    config = TernaryExpertsConfig(base=described, num_local_experts=experts, num_experts_per_tok=top_k,
+                                  router_aux_loss_coef=router_aux_loss_coef, expert_layers=layers, routers_started=False)  # fmt: skip
+    config.architectures = [TernaryExpertsForCausalLM.__name__]
+    if packed:
+        config = _packed_config(config.to_dict(), stored)
+    config.save_pretrained(str(out_dir))
+    _copy_the_rest(source, out_dir)
+    if packed:
+        load_model(out_dir)  # a packed model is small: it is not left behind unless it loads
     return sizes
 
 

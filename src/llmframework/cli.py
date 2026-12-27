@@ -271,6 +271,64 @@ def _pack(args: argparse.Namespace) -> int:
     return 0
 
 
+def _layer_choice(text: str | None, folder: Path) -> list[int] | None:
+    """The layers ``--layers`` names, of the model in ``folder``: None for every layer."""
+    if text is None:
+        return None
+    from llmframework.backends import ternary_experts
+
+    try:
+        count = int(json.loads((folder / "config.json").read_text(encoding="utf-8"))["num_hidden_layers"])
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ValueError(f"{folder / 'config.json'} does not say how many layers the model has (num_hidden_layers)") from None
+    return ternary_experts.layer_choice(text, count)
+
+
+def _upcycle(args: argparse.Namespace) -> int:
+    source, out = Path(args.model), Path(args.out)
+    if not (source / "config.json").is_file():
+        raise ValueError(f"no model in {source}: a model is a folder with a config.json")
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ValueError(f"{out} already holds something: choose a new folder. A model is never written over")
+    from llmframework.backends import ternary_experts
+
+    layers = _layer_choice(args.layers, source)
+    sizes = ternary_experts.upcycle_checkpoint(source, out, experts=args.experts, top_k=args.top_k, init=args.init, seed=args.seed,
+                                               layers=layers, packed=args.pack, precision=args.precision)  # fmt: skip
+
+    def gib(count: int) -> str:
+        return f"{count / 2**30:.2f} GiB" if count >= 2**29 else f"{count / 2**20:.1f} MiB"
+
+    where = "every layer" if layers is None else f"{len(sizes['layers'])} layers ({_ranges(sizes['layers'])})"
+    stored = "two bits a weight, for running" if args.pack else "32 bits a weight, for training"
+    print(f"Wrote {source} to {out} with {args.experts} ternary experts beside the MLP of {where}.\n"
+          f"  experts:          {gib(sizes['experts'])}  ({stored})\n"
+          f"  the rest:         {gib(sizes['rest'])}\n"
+          f"  the whole model:  {gib(sizes['experts'] + sizes['rest'])}, in {sizes['files']} weight file(s)")  # fmt: skip
+    if args.init == "zero":
+        print("The experts have not been trained, and start at zero: the model computes what the one it was made from computes.")
+    else:
+        print("The experts have not been trained, and start as copies of each layer's MLP: until they are trained the model\n"
+              "does not compute what the one it was made from computes, and its answers are worse.")
+    if args.pack:
+        print("It is packed: a model for running, not for training. To train the experts, write it without --pack.")
+    else:
+        print(f"To train the experts, give `recipe` this model: --checkpoint NAME={out.as_posix()}. "
+              f"To pack it for running: python -m llmframework pack {out.as_posix()} --out DIR")  # fmt: skip
+    return 0
+
+
+def _ranges(numbers: Sequence[int]) -> str:
+    """Whole numbers as written by hand: 0-3, 8, 20-27."""
+    runs: list[list[int]] = []
+    for number in sorted(numbers):
+        if runs and number == runs[-1][1] + 1:
+            runs[-1][1] = number
+        else:
+            runs.append([number, number])
+    return ", ".join(str(first) if first == last else f"{first}-{last}" for first, last in runs)
+
+
 def _write_recipe(args: argparse.Namespace) -> int:
     from llmframework import template
     from llmframework.backends.reference import describe_directory, describe_tokenizer_file
@@ -298,11 +356,14 @@ def _write_recipe(args: argparse.Namespace) -> int:
             raise ValueError(f"no such file or folder: {where}")
         tokenizer = describe_tokenizer_file(where)
         model = f"--tokenizer {where.as_posix()}"
+    if args.expert_layers is not None and not args.ternary_experts:
+        raise ValueError("--expert-layers says which layers --ternary-experts adds experts to: give both")
+    expert_layers = _layer_choice(args.expert_layers, where) if args.expert_layers is not None and args.checkpoint else None
     recipe = template.build(
         folders, checkpoint=checkpoint, tokenizer=tokenizer, name=args.name, method=args.method, max_seq_len=args.max_seq_len,
         batch_size=args.batch_size, max_gpu_hours=args.max_gpu_hours, moe=args.moe, d_model=args.d_model,
         n_layers=args.n_layers, n_heads=args.n_heads, matmulfree=args.matmulfree,
-        ternary_experts=args.ternary_experts,
+        ternary_experts=args.ternary_experts, expert_layers=expert_layers,
     )  # fmt: skip
     if out.suffix.lower() == ".json":
         text = json.dumps(recipe, indent=2) + "\n"
@@ -323,7 +384,8 @@ def _write_recipe(args: argparse.Namespace) -> int:
     if args.moe:
         what += f", {'converted to' if checkpoint else 'as'} a mixture of {args.moe} experts"
     if args.ternary_experts:
-        what += f", with {args.ternary_experts} ternary experts added to every layer (only they are trained)"
+        to = "every layer" if expert_layers is None else f"{len(expert_layers)} layers ({_ranges(expert_layers)})"
+        what += f", with {args.ternary_experts} ternary experts added to {to} (only they are trained)"
     lines = [f"Wrote {out}: {len(ordered)} stage(s), {what}.", ""]
     width = max(len(stage["name"]) for stage in recipe["stages"])
     for number, (stage, folder) in enumerate(zip(recipe["stages"], ordered), start=1):
@@ -629,6 +691,9 @@ def parser() -> argparse.ArgumentParser:
                            "checkpoint converted to one")  # fmt: skip
     four.add_argument("--ternary-experts", type=int, metavar="EXPERTS",
                       help="with --checkpoint: add this many ternary experts beside every layer's MLP, and train them alone")
+    four.add_argument("--expert-layers", metavar="LAYERS",
+                      help="with --ternary-experts: the layers that get experts, numbered from 0: all (default), last:N, "
+                           "first:N, or numbers and ranges such as 0,4,8 or 20-27. Fewer layers need less memory to train")  # fmt: skip
     four.add_argument("--matmulfree", action="store_true",
                       help="with --tokenizer: the new model is a MatMul-free one (ternary weights, no attention)")
     four.add_argument("--d-model", type=int, default=512, metavar="N", help="a new model's width (default 512)")
@@ -652,6 +717,33 @@ def parser() -> argparse.ArgumentParser:
                       help="store everything but the experts in this precision (default: as it is). The reference backend "
                            "writes float32: float16 or bfloat16 halves that")  # fmt: skip
     five.set_defaults(run=_pack)
+
+    seven = commands.add_parser(
+        "upcycle",
+        help="write a model as one with ternary experts, without training it",
+        description="Write a dense model as a model with ternary experts beside its layers' MLPs, without training it "
+                    "and without data. The model is read a weight at a time, so this needs little memory whatever "
+                    "its size. The experts are untrained: by default they start at zero, and the model computes what "
+                    "the one it was made from computes. Training them is `recipe` and `train` with the result as "
+                    "the checkpoint, or with the original and --ternary-experts, which does both in one run.",
+    )  # fmt: skip
+    seven.add_argument("model", help="the model's folder: config.json, weights in the safetensors format, and its tokenizer")
+    seven.add_argument("--experts", type=int, required=True, metavar="N", help="how many experts each layer is given: 2 or more")
+    seven.add_argument("--out", required=True, metavar="DIR", help="the folder to write the model to; it must be new or empty")
+    seven.add_argument("--layers", metavar="LAYERS",
+                       help="the layers that get experts, numbered from 0: all (default), last:N, first:N, or numbers "
+                            "and ranges such as 0,4,8 or 20-27")  # fmt: skip
+    seven.add_argument("--top-k", type=int, default=1, metavar="K", help="how many experts read each token (default 1)")
+    seven.add_argument("--init", choices=("zero", "copy"), default="zero",
+                       help="how the experts start. zero (default): the model computes what it did. copy: each expert "
+                            "is a ternary copy of its layer's MLP, as the paper starts them, which changes the model "
+                            "until it is trained")  # fmt: skip
+    seven.add_argument("--seed", type=int, default=1, help="what the routers' starting weights are drawn from (default 1)")
+    seven.add_argument("--pack", action="store_true",
+                       help="store the experts as two bits a weight: a small model for running, which cannot be trained")
+    seven.add_argument("--precision", choices=("float32", "float16", "bfloat16"),
+                       help="with --pack: store everything else in this precision (default: as the model has it)")
+    seven.set_defaults(run=_upcycle)
 
     six = commands.add_parser(
         "fetch",

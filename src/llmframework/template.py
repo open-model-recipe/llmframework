@@ -109,6 +109,7 @@ def build(
     n_heads: int = 8,
     matmulfree: bool = False,
     ternary_experts: int | None = None,
+    expert_layers: list[int] | None = None,
     validate: bool = True,
 ) -> dict[str, Any]:
     """The recipe for these datasets, as a document ``parse_recipe`` accepts.
@@ -146,6 +147,8 @@ def build(
             raise ValueError("ternary experts are added to a model that exists: give --checkpoint, not --tokenizer")
         if ternary_experts < 2:
             raise ValueError("a model is given 2 ternary experts or more")
+        if expert_layers is not None and (not expert_layers or min(expert_layers) < 0 or len(set(expert_layers)) != len(expert_layers)):
+            raise ValueError("the layers given experts are numbered from 0, each named once")
         if moe is not None:
             raise ValueError("--moe and --ternary-experts each turn the checkpoint into a mixture of experts: give one")
         if checkpoint.family != "dense":
@@ -194,6 +197,7 @@ def build(
         if ternary_experts:
             init["seed"] = 1
             init["transforms"] = [{"kind": "ternary_experts", "experts": ternary_experts, "top_k": 1, "init": "copy",
+                                   **({} if expert_layers is None else {"layers": sorted(expert_layers)}),
                                    "acknowledge": "architecture-change"}]  # fmt: skip
 
     licenses = sorted({license for folder in ordered for license in folder.licenses})

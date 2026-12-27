@@ -729,8 +729,15 @@ it computes comes on top, and grows with the batch and the context length. They 
 arithmetic from the models' published sizes: none of these runs has been made. The 3B
 model does not fit one GPU in common use, the 1.5B model needs an 80 GB one, and none of
 the three fits an 11 GB card. Fewer experts cost in proportion (`--ternary-experts 2`
-halves the training figure, less the model itself). There is no setting yet that gives
-experts to some layers only.
+halves the training figure, less the model itself), and so do fewer layers:
+`--expert-layers last:3` gives experts to the last three layers only, which is how the
+1.5B model is trained on an 11 GB card. The README has
+[what fits such a card](../README.md#ternary-experts-on-an-11-gb-gpu).
+
+**Without training.** `python -m llmframework upcycle checkpoints/Qwen2.5-Coder-3B --experts 4 --pack --out checkpoints/Qwen2.5-Coder-3B-experts-packed`
+writes the model with its experts in place straight from the checkpoint, with no data
+and no GPU. Its experts are untrained and add nothing yet, so it answers as the model
+you gave it does: see [upcycling without training](../README.md#upcycling-without-training).
 
 **The same with Qwen2.5-Coder-1.5B:** write `Qwen2.5-Coder-1.5B` wherever these commands
 say `Qwen2.5-Coder-3B` (the download, `describe`, and both `--checkpoint` options), and

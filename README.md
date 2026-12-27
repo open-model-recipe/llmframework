@@ -89,7 +89,7 @@ Installed with this Python:
   ...
 GPU: NVIDIA GeForce GTX 1080 Ti. PyTorch can train on it.
 
-Ready. Commands are typed as:  python -m llmframework <command>   (fetch, convert, recipe, train, pack, describe)
+Ready. Commands are typed as:  python -m llmframework <command>   (fetch, convert, recipe, train, upcycle, pack, describe)
 ```
 
 | Option | Use it when |
@@ -1080,7 +1080,8 @@ stages:
 
 | Setting | Values | What it does |
 |---|---|---|
-| `experts` | 2 or more | Experts added to every layer. The paper uses 4 |
+| `experts` | 2 or more | Experts added to each layer that gets them. The paper uses 4 |
+| `layers` | absent (every layer), or a list such as `[25, 26, 27]` | The layers that get experts, numbered from 0. Fewer layers need less memory to train: see [an 11 GB GPU](#ternary-experts-on-an-11-gb-gpu). `recipe --expert-layers last:3` writes it |
 | `top_k` | 1 (default) to `experts` | Experts a token is sent to. The paper uses 1: with the model's own MLP that is two MLPs a token |
 | `init` | `copy` (default), `zero` | How the experts start. `copy`: each is a ternary copy of its layer's MLP, as in the paper; the model is then no longer exactly the one you gave it, and training has to settle it. `zero`: the same, with each expert's output silenced, so the model starts as exactly the one you gave it; this is checked before training. The paper did not try `zero` |
 | `router_aux_loss_coef` | 0.01 (default) | The weight of the loss term that keeps the experts evenly used |
@@ -1106,8 +1107,9 @@ What to know:
   gradient and two values of the optimizer), on top of the model itself: four experts in
   every layer of a 3B model are about 160 GB.
   [Walkthrough 10](docs/WALKTHROUGHS.md#10-add-ternary-experts-to-a-model) has the
-  figures for three sizes of one model. There is no setting yet that gives experts to
-  some layers only.
+  figures for three sizes of one model. Giving experts to some layers only (`layers`)
+  is what brings that within reach of one GPU: see
+  [an 11 GB GPU](#ternary-experts-on-an-11-gb-gpu).
 - **How the routers start.** A new router's weights are random, and most of what it
   reads is the same for every token, so left alone it would send nearly everything to one
   expert and the run would stop at its first steps. When training starts, each router is
@@ -1148,6 +1150,77 @@ further, so keep the model it was packed from.
 
 A model with experts, packed or not, is in this project's own format: it is loaded by
 this project's code, not by `transformers` alone.
+
+#### Upcycling without training
+
+`upcycle` writes a model as one with ternary experts straight from its checkpoint: no
+data, no training, no GPU. The model is read one weight at a time and written a 2 GB
+file at a time, so it needs the memory of one such file, not of the model.
+
+```
+python -m llmframework upcycle checkpoints/Qwen2.5-Coder-1.5B --experts 4 --pack --out checkpoints/Qwen2.5-Coder-1.5B-experts-packed
+python -m llmframework upcycle checkpoints/Qwen2.5-Coder-1.5B --experts 2 --layers last:3 --out checkpoints/Qwen2.5-Coder-1.5B-experts
+```
+
+The first writes a packed model, for running. The second writes one whose experts can
+be trained: give it to `recipe` as the `--checkpoint`, with no `--ternary-experts`
+(it has them), and write `trainable: experts` in each stage's `params`.
+
+| Option | Default | Means |
+|---|---|---|
+| `--experts N` | | Experts for each layer that gets them: 2 or more |
+| `--layers LAYERS` | `all` | Which layers: `all`, `last:N`, `first:N`, or numbers and ranges such as `0,4,8` or `20-27` |
+| `--init` | `zero` | `zero`: the model computes exactly what it did. `copy`: each expert is a ternary copy of its layer's MLP, as the paper starts them |
+| `--top-k K` | `1` | Experts a token is sent to |
+| `--seed N` | `1` | What the routers' starting weights are drawn from |
+| `--pack` | | Store the experts as two bits a weight: small, for running, and not trainable |
+| `--precision` | as the model has it | With `--pack`: store everything else in this precision |
+
+What to know:
+
+- **The experts are untrained.** Upcycling changes what the model is made of, not what
+  it knows. With `--init zero` the experts add nothing yet, so the result answers as
+  the model you gave it does; with `--init copy` it answers worse until it is trained.
+  What the experts are for is only learned from data, by `train`.
+- **It writes what a run would start from.** With the same options and seed, the result
+  holds exactly the weights `recipe --ternary-experts` and `train` begin with, so
+  training it later is the same as doing both in one run. Its routers are started on
+  the data when its first stage begins, as a run's are.
+- **Size.** Unpacked, an expert is 32 bits a weight: four experts in every layer of
+  Qwen2.5-Coder-1.5B are about 18.5 GB on disk, beside the model's 3.1 GB. Packed they
+  are about 1.2 GB. `--layers` reduces both in proportion.
+
+#### Ternary experts on an 11 GB GPU
+
+Training holds 16 bytes for every expert weight, so what fits is decided by how many
+experts there are and how many layers have them. For Qwen2.5-Coder, one expert in one
+layer costs:
+
+| Model | One expert in one layer | The model itself (16 bits, frozen) | Fits in about 8 GB, leaving room for a step |
+|---|---|---|---|
+| `Qwen2.5-Coder-0.5B` (24 layers) | 0.21 GB | 1.0 GB | 4 experts in 8 layers (7.7 GB), or 2 in 12 (6.0 GB) |
+| `Qwen2.5-Coder-1.5B` (28 layers) | 0.66 GB | 3.1 GB | 2 experts in 3 layers (7.1 GB) |
+| `Qwen2.5-Coder-3B` (36 layers) | 1.08 GB | 6.2 GB | 2 experts in 1 layer (8.4 GB): too tight to recommend |
+
+For the 1.5B model:
+
+```
+python -m llmframework recipe --data data/answers --eval eval/answers --checkpoint Qwen/Qwen2.5-Coder-1.5B=checkpoints/Qwen2.5-Coder-1.5B --ternary-experts 2 --expert-layers last:3 --batch-size 1 --max-seq-len 512 --name qwen-coder-1.5b-experts
+```
+
+and then add `autocast: bf16` to the stage's `params` in the file it writes, which
+halves what a step holds while it computes.
+
+- **These figures are arithmetic** from the models' published sizes, and none of these
+  runs has been made. What a step itself holds comes on top and depends on the batch and
+  the context length, which is why the example sets both low. If training stops with an
+  out-of-memory error, use fewer layers first.
+- **Why the last layers.** With the model's own weights frozen, a step only has to work
+  backwards as far as the first layer that has experts, so experts in the last layers
+  cost the least to train. Whether the last layers are also where experts help most has
+  not been measured here; the paper gives them to every layer.
+- **A packed model always fits.** Running needs no gradients: all four experts in every
+  layer of the 1.5B model are 4.2 GB packed.
 
 ```python
 from llmframework.backends import ternary_experts
@@ -1246,7 +1319,7 @@ says why and stops.
 | What you see | Cause | What to do |
 |---|---|---|
 | "this command needs the Python package '...', which is not installed in this Python" | Only `convert` and `fetch` run without the libraries: `describe`, `recipe`, `train` and `pack` need them, and this Python does not have them | Run `python install.py`, or run the command in the container image: `docker run --rm --gpus all -v ${PWD}:/work llmframework COMMAND ...` |
-| `pip` fails with a path-length `OSError` (Windows) | The Microsoft Store Python installs into a very long path | Create a virtual environment in a short path and install there: `python -m venv C:\llmvenv`, then `C:\llmvenv\Scripts\python install.py` |
+| "This Python installs packages into a folder whose path is too long for Windows", or `pip` fails with a path-length `OSError` | The Microsoft Store Python installs into a very long path, and PyTorch's files do not fit in the 260 characters Windows allows | Install into an environment in a short path, which one command makes: `python install.py --venv C:\llmvenv` (with `--older-gpu` if you use it), then run commands as `C:\llmvenv\Scripts\python -m llmframework ...` |
 | "PyTorch is a CPU-only build" | On Windows `pip install torch` installs the CPU build | Install again, naming a CUDA build: `python install.py --torch "..."` with what [pytorch.org](https://pytorch.org/get-started/locally/) gives for your card (`torch`, `torchvision` and `torchaudio` together) |
 | "An Application Control policy has blocked this file" | Windows Smart App Control, or an organisation's policy, blocks PyTorch's library. It applies to administrators too | Use the container image ([Install](#install)), or WSL2. Turning Smart App Control off may not be reversible without reinstalling Windows, so it is not suggested |
 | "built for a newer CUDA version than the NVIDIA driver supports" | The driver is older than the PyTorch build | Update the NVIDIA driver, or install a PyTorch build for an older CUDA version |

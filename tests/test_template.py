@@ -334,6 +334,55 @@ def test_a_clone_that_cannot_be_written_to_is_installed_from_a_copy(installer, m
     assert "-e" not in ran[1] and ran[1][-1].endswith("llmframework[dev]") and str(ROOT) not in ran[1][-1]
 
 
+STORE_PYTHON = (r"C:\Users\someone\AppData\Local\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0"
+                r"\LocalCache\local-packages\Python313\site-packages")
+
+
+def test_a_python_whose_packages_folder_is_too_long_for_windows_is_refused_before_anything_is_downloaded(installer, monkeypatch, capsys):
+    assert installer.too_long(STORE_PYTHON, windows=True, long_paths=False), "the Microsoft Store's Python"
+    assert not installer.too_long(STORE_PYTHON, windows=True, long_paths=True), "long paths are turned on"
+    assert not installer.too_long(STORE_PYTHON, windows=False, long_paths=False)
+    assert not installer.too_long(r"C:\llmvenv\Lib\site-packages", windows=True, long_paths=False)
+    assert not installer.too_long(r"C:\Users\someone\AppData\Local\Programs\Python\Python313\Lib\site-packages",
+                                  windows=True, long_paths=False)  # fmt: skip
+
+    ran = []
+    monkeypatch.setattr(installer, "packages_folder", lambda: STORE_PYTHON)
+    monkeypatch.setattr(installer, "long_paths", lambda: False)
+    monkeypatch.setattr(installer.os, "name", "nt")
+    monkeypatch.setattr(installer.subprocess, "call", lambda step, **_: ran.append(step) or 0)
+    assert installer.main(["--older-gpu"]) == 2 and ran == [], "nothing is installed"
+    said = capsys.readouterr().out
+    assert "too long for Windows" in said and STORE_PYTHON in said and "Nothing was installed" in said
+    assert "python install.py --older-gpu --venv C:\\llmvenv" in said
+    assert "C:\\llmvenv\\Scripts\\python -m llmframework <command>" in said
+    assert installer.main(["--torch", "torch==2.14.1 --index-url https://example.invalid/whl", "--no-mmfreelm"]) == 2
+    assert 'python install.py --torch "torch==2.14.1 --index-url https://example.invalid/whl" --no-mmfreelm --venv' in capsys.readouterr().out
+
+
+def test_an_environment_in_a_short_path_is_made_and_installed_into_by_one_command(installer, monkeypatch, capsys, tmp_path):
+    ran = []
+    folder = tmp_path / "env"
+    python = installer.environment_python(str(folder), installer.os.name == "nt")
+
+    def call(step, **_):
+        ran.append([str(word) for word in step])
+        if step[1:3] == ["-m", "venv"]:  # what `python -m venv` leaves behind
+            python.parent.mkdir(parents=True)
+            python.write_bytes(b"")
+        return 0
+
+    monkeypatch.setattr(installer.subprocess, "call", call)
+    assert installer.main(["--older-gpu", "--venv", str(folder), "--torch", "torch==2.14.1 --index-url https://example.invalid/whl"]) == 0
+    assert ran[0] == [installer.sys.executable, "-m", "venv", str(folder)]
+    assert ran[1] == [str(python), str(installer.HERE / "install.py"), "--older-gpu", "--torch",
+                      "torch==2.14.1 --index-url https://example.invalid/whl"]  # fmt: skip
+    assert f"{python} -m llmframework <command>" in capsys.readouterr().out
+    ran.clear()
+    assert installer.main(["--venv", str(folder), "--check"]) == 0
+    assert len(ran) == 1 and ran[0][2:] == ["--check"], "an environment that is there is used as it is"
+
+
 def test_the_container_image_is_installed_by_the_same_script(installer):
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "RUN python /opt/llmframework/install.py" in dockerfile and "install.py /opt/llmframework/" in dockerfile

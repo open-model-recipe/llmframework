@@ -699,3 +699,198 @@ def test_the_command_takes_the_option_and_says_what_it_wrote(world, base, tmp_pa
     assert "with 4 ternary experts added to every layer (only they are trained)" in capsys.readouterr().out
     written = out.read_text(encoding="utf-8")
     assert "kind: ternary_experts" in written and "trainable: experts" in written and "min_router_entropy: 0.5" in written
+
+
+# ------------------------------------------------------------------- experts beside some layers only
+
+
+def test_the_layers_a_command_names_are_read_as_written():
+    assert te.layer_choice("all", 8) is None
+    assert te.layer_choice("last:3", 8) == [5, 6, 7] and te.layer_choice("first:2", 8) == [0, 1]
+    assert te.layer_choice("0,4,6-7", 8) == [0, 4, 6, 7] and te.layer_choice("2-4", 8) == [2, 3, 4]
+    for wrong in ("last:9", "last:0", "8", "3-9", "1,1", "some", "", "4-2", "-1"):
+        with pytest.raises(ValueError, match="layers"):
+            te.layer_choice(wrong, 8)
+    assert te.layers_problem([1, 3]) is None and te.layers_problem([1, 3], 4) is None
+    assert "numbered 0 to 3" in te.layers_problem([1, 4], 4)
+    for wrong in ([], [1, 1], [-1], [1.5], "1", [True]):
+        assert "layers is a list" in te.layers_problem(wrong)
+
+
+def test_experts_can_be_given_to_some_layers_and_the_others_stay_as_they_were(ids, tmp_path):
+    dense = tiny(num_hidden_layers=4)
+    before = logits(dense, ids)
+    everywhere = te.memory(te.add_experts(tiny(num_hidden_layers=4), experts=EXPERTS))["experts"]
+    model = te.add_experts(dense, experts=EXPERTS, init="zero", seed=3, layers=[3, 1]).eval()
+    assert [isinstance(layer.mlp, te.RoutedMLP) for layer in model.base.model.layers] == [False, True, False, True]
+    assert model.config.expert_layers == [1, 3] and te.memory(model)["experts"] == everywhere // 2
+    assert torch.equal(logits(model, ids), before)
+    output = model(input_ids=ids, attention_mask=torch.ones_like(ids), labels=ids, output_router_logits=True)
+    assert len(output.router_logits) == 2 and torch.isfinite(output.loss)
+    assert te.train_only_experts(model) == sum(p.numel() for name, p in model.named_parameters() if ".layers.1.mlp." in name
+                                               and te.is_added(name)) * 2  # fmt: skip
+
+    with torch.no_grad():
+        model.base.model.layers[3].mlp.experts[0].down_proj.weight.normal_(0, 0.05, generator=torch.Generator().manual_seed(5))
+    moved = logits(model, ids)
+    model.save_pretrained(str(tmp_path / "saved"))
+    assert json.loads((tmp_path / "saved" / "config.json").read_text(encoding="utf-8"))["expert_layers"] == [1, 3]
+    assert torch.equal(logits(te.load_model(tmp_path / "saved").eval(), ids), moved)
+    te.pack_model(tmp_path / "saved", tmp_path / "packed")
+    assert torch.allclose(logits(te.load_model(tmp_path / "packed").eval(), ids), moved, atol=1.0e-5)
+
+    with pytest.raises(ValueError, match="numbered 0 to 3"):
+        te.add_experts(tiny(num_hidden_layers=4), experts=EXPERTS, layers=[4])
+    assert ("invalid_param", "ternary_experts." + te.layers_problem([])) in te.transform_problems({"experts": 4, "layers": []})
+
+
+def test_a_recipe_gives_experts_to_the_layers_it_names_and_says_so_only_then(world, base):
+    result, backend = experts_run(world, base, "ternary-experts-one-layer", experts_doc(base, layers=[1]))
+    assert result.status == "promoted" and all(len(step["expert_load"]) == EXPERTS for step in backend.reported)
+    _, transformers, _ = _libraries()
+    weights = _load(transformers, result.exported).state_dict()
+    assert "base.model.layers.1.mlp.experts.0.down_proj.weight" in weights and "base.model.layers.1.mlp.shared.up_proj.weight" in weights
+    assert "base.model.layers.0.mlp.up_proj.weight" in weights and not any(".layers.0.mlp.experts." in name for name in weights)
+
+    def rendered(out):
+        return json.loads(next((world.root / out / "config").glob("*.json")).read_text(encoding="utf-8"))
+
+    assert rendered("ternary-experts-one-layer")["model"]["ternary_experts"]["layers"] == [1]
+    experts_run(world, base, "ternary-experts-every-layer", experts_doc(base))
+    assert "layers" not in rendered("ternary-experts-every-layer")["model"]["ternary_experts"], "a recipe without it renders as it did"
+    for wrong in ([7], [], "last"):
+        assert codes(experts_run, world, base, "ternary-experts-wrong-layers", experts_doc(base, layers=wrong)) == {"invalid_param"}
+
+    assert template.build([folder("conversation")], checkpoint=CHECKPOINT, ternary_experts=4, expert_layers=[5, 4], validate=False)[
+        "init"]["transforms"][0]["layers"] == [4, 5]  # fmt: skip
+    assert "layers" not in template.build([folder("conversation")], checkpoint=CHECKPOINT, ternary_experts=4, validate=False)[
+        "init"]["transforms"][0]  # fmt: skip
+
+
+def test_the_recipe_command_takes_the_layers(world, base, tmp_path, capsys):
+    out = tmp_path / "recipe.yaml"
+    arguments = ["recipe", "--data", str(world.birds_root), "--eval", str(world.birds_eval_root), "--checkpoint",
+                 f"local/tiny-cats={base.path}", "--max-seq-len", "32", "--out", str(out)]  # fmt: skip
+    assert main(arguments + ["--ternary-experts", "2", "--expert-layers", "last:1"]) == 0
+    count = json.loads((base.path / "config.json").read_text(encoding="utf-8"))["num_hidden_layers"]
+    assert f"with 2 ternary experts added to 1 layers ({count - 1}) (only they are trained)" in capsys.readouterr().out
+    assert f"layers: [{count - 1}]" in out.read_text(encoding="utf-8")
+    assert main(arguments + ["--out", str(tmp_path / "other.yaml"), "--expert-layers", "last:1"]) == 2
+    assert "give both" in capsys.readouterr().err
+    assert main(arguments + ["--out", str(tmp_path / "other.yaml"), "--ternary-experts", "2", "--expert-layers", "last:99"]) == 2
+    assert "layers" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------- X7: upcycling without training
+
+
+def saved_dense(folder, kind="llama", precision=None, **changes):
+    """A dense model as a checkpoint folder, and the model itself."""
+    dense = tiny(kind, **changes)
+    if precision is not None:
+        dense = dense.to(precision)
+    dense.save_pretrained(str(folder))
+    (folder / "tokenizer.json").write_text("{}", encoding="utf-8")
+    return dense
+
+
+def same_weights(one, other):
+    one, other = one.state_dict(), other.state_dict()
+    assert one.keys() == other.keys()
+    for name, value in one.items():
+        assert value.dtype == other[name].dtype and torch.equal(value, other[name]), name
+
+
+@pytest.mark.parametrize("init", te.INITS)
+@pytest.mark.parametrize("layers", [None, [0, 2]])
+def test_upcycling_writes_what_adding_experts_in_memory_makes_a_weight_at_a_time(init, layers, ids, tmp_path):
+    dense = saved_dense(tmp_path / "dense", num_hidden_layers=3)
+    before = logits(dense, ids)
+    sizes = te.upcycle_checkpoint(tmp_path / "dense", tmp_path / "out", experts=EXPERTS, init=init, seed=7, layers=layers,
+                                  shard_bytes=40_000)  # fmt: skip
+    assert sizes["files"] > 1 and sizes["layers"] == (layers or [0, 1, 2]), "written in several files, none held whole"
+    assert (tmp_path / "out" / "model.safetensors.index.json").is_file() and (tmp_path / "out" / "tokenizer.json").is_file()
+    assert not list((tmp_path / "out").glob("part-*"))
+    written = te.load_model(tmp_path / "out").eval()
+    wanted = te.add_experts(dense, experts=EXPERTS, init=init, seed=7, layers=layers).eval()
+    same_weights(written, wanted)
+    assert torch.equal(logits(written, ids), logits(wanted, ids))
+    assert torch.equal(logits(written, ids), before) == (init == "zero"), "zero changes nothing; copy does"
+    stored = te.memory(written)
+    assert sizes["experts"] == stored["experts"] and 0 <= stored["rest"] - sizes["rest"] <= 128, "but for buffers that are not stored"
+    config = json.loads((tmp_path / "out" / "config.json").read_text(encoding="utf-8"))
+    assert config["routers_started"] is False and config.get("expert_layers") == layers and config["model_type"] == "ternary_experts"
+
+
+@pytest.mark.parametrize("precision", [None, "float16"])
+def test_upcycling_straight_to_a_packed_model_is_packing_the_model_with_experts(precision, ids, tmp_path):
+    dense = saved_dense(tmp_path / "dense", "qwen2", torch.bfloat16, tie_word_embeddings=True)
+    sizes = te.upcycle_checkpoint(tmp_path / "dense", tmp_path / "packed", experts=EXPERTS, init="copy", seed=7, packed=True,
+                                  precision=precision, shard_bytes=40_000)  # fmt: skip
+    te.add_experts(dense, experts=EXPERTS, init="copy", seed=7).save_pretrained(str(tmp_path / "trainable"))
+    te.pack_model(tmp_path / "trainable", tmp_path / "wanted", precision)
+    written, wanted = te.load_model(tmp_path / "packed").eval(), te.load_model(tmp_path / "wanted").eval()
+    same_weights(written, wanted)
+    assert torch.equal(logits(written, ids), logits(wanted, ids))
+    assert {value.dtype for value in written.state_dict().values() if value.is_floating_point()} == {
+        getattr(torch, precision or "bfloat16")}  # fmt: skip
+    assert written.get_output_embeddings().weight is written.get_input_embeddings().weight, "tied as the model's were"
+    assert sizes["experts"] == te.memory(written)["experts"] and written.config.packed
+    whole = te.upcycle_checkpoint(tmp_path / "dense", tmp_path / "whole", experts=EXPERTS, init="copy", seed=7)
+    assert sizes["experts"] * 16 == pytest.approx(whole["experts"], rel=0.01), "two bits a weight against 32"
+    same_weights(te.load_model(tmp_path / "whole"), te.load_model(tmp_path / "trainable"))
+
+
+def test_a_model_that_cannot_be_upcycled_is_refused_before_anything_is_written(tmp_path):
+    saved_dense(tmp_path / "dense")
+    te.upcycle_checkpoint(tmp_path / "dense", tmp_path / "experts", experts=2)
+    for arguments, said in (
+        (dict(source="experts", experts=2), "already has ternary experts"),
+        (dict(source="dense", experts=1), "experts \\(2 or more\\)"),
+        (dict(source="dense", experts=2, layers=[5]), "numbered 0 to 1"),
+        (dict(source="dense", experts=2, precision="float16"), "a precision is for a packed model"),
+        (dict(source="dense", experts=2, init="half"), "init must be one of"),
+        (dict(source="nothing", experts=2), "no model in"),
+    ):
+        source = tmp_path / arguments.pop("source")
+        with pytest.raises(ValueError, match=said):
+            te.upcycle_checkpoint(source, tmp_path / "refused", **arguments)
+        assert not (tmp_path / "refused").exists()
+    config = json.loads((tmp_path / "dense" / "config.json").read_text(encoding="utf-8"))
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "config.json").write_text(json.dumps({**config, "model_type": "gpt2"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="a gpt2 model has not been tried"):
+        te.upcycle_checkpoint(tmp_path / "other", tmp_path / "refused", experts=2)
+
+
+def test_the_upcycle_command_writes_the_model_and_a_run_then_trains_its_experts(world, base, tmp_path, capsys):
+    upcycled, packed = tmp_path / "tiny-experts", tmp_path / "tiny-packed"
+    count = json.loads((base.path / "config.json").read_text(encoding="utf-8"))["num_hidden_layers"]
+    assert main(["upcycle", str(base.path), "--experts", "4", "--layers", "last:1", "--out", str(upcycled)]) == 0
+    said = capsys.readouterr().out
+    assert f"with 4 ternary experts beside the MLP of 1 layers ({count - 1})" in said and "32 bits a weight, for training" in said
+    assert "start at zero: the model computes what the one it was made from computes" in said and "--checkpoint NAME=" in said
+    assert main(["upcycle", str(base.path), "--experts", "4", "--out", str(upcycled)]) == 2
+    assert "already holds something" in capsys.readouterr().err
+    assert main(["upcycle", str(base.path), "--experts", "4", "--init", "copy", "--pack", "--out", str(packed)]) == 0
+    said = capsys.readouterr().out
+    assert "every layer" in said and "two bits a weight, for running" in said and "its answers are worse" in said
+    assert "It is packed" in said and te.load_model(packed).config.packed
+    assert main(["upcycle", str(upcycled), "--experts", "4", "--out", str(tmp_path / "twice")]) == 2
+    assert "already has ternary experts" in capsys.readouterr().err
+
+    info = describe_directory(upcycled, "local/tiny-experts")
+    assert info.family == "moe" and info.license == base.described.license, "the tokenizer and the model card came with it"
+    doc = copy.deepcopy(base.recipe)
+    doc["init"].update(checkpoint="local/tiny-experts", revision=info.revision)
+    doc["abort"]["min_router_entropy"] = 0.5
+    doc["stages"][0].update(method="full", params={"batch_size": 8, "max_steps": 8, "checkpoint_every": 8, "learning_rate": 1.0e-3,
+                                                   "trainable": "experts"})  # fmt: skip
+    backend = ReferenceBackend(checkpoints={"local/tiny-experts": upcycled}, device="cpu")
+    result = run_stage(parse_recipe(doc), "sft", backend=backend, manifest=world.birds, data_root=world.birds_root,
+                       out_dir=tmp_path / "run", eval_manifest=world.birds_eval, eval_root=world.birds_eval_root)  # fmt: skip
+    assert result.steps == 8, "its routers were started on the data before the first step, so the run is not stopped at step 0"
+    rendered = json.loads(next((tmp_path / "run" / "config").glob("*.json")).read_text(encoding="utf-8"))
+    assert rendered["model"]["router_start_batches"] == te.ROUTER_START_BATCHES
+    trained = te.load_model(result.checkpoint if (result.checkpoint / "config.json").is_file() else result.exported)
+    assert trained.config.routers_started is True and trained.config.expert_layers == [count - 1]
