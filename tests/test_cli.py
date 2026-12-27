@@ -2,6 +2,7 @@
 
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -214,3 +215,56 @@ def test_a_recipe_that_is_not_one_is_reported_not_run(raw, tmp_path, capsys):
     assert run("train", recipe, "--data", tmp_path, "--out", tmp_path / "run") == 2
     assert "error:" in capsys.readouterr().err
     assert run("train", tmp_path / "missing.yaml", "--data", tmp_path, "--out", tmp_path / "run") == 2
+
+
+# ------------------------------------------------------------------ I22: finishing a conversion that stopped at its manifest
+
+
+def test_a_conversion_whose_shards_cannot_be_read_back_is_finished_without_converting_again(raw, tmp_path, capsys, monkeypatch):
+    import shutil
+
+    from llmframework import ingest
+
+    arguments = ["convert", raw / "wiki", "--license", "CC-BY-4.0", "--format", "docs", "--set", "min_chars=1"]
+    assert run(*arguments, "--out", tmp_path / "whole") == 0
+    wanted = load_manifest(tmp_path / "whole" / "manifest.json")
+    assert not (tmp_path / "whole" / ingest.UNFINISHED).exists() and wanted.shards[0].lineage["options"]
+    capsys.readouterr()
+
+    def blocked(root, entries, **more):  # what Windows gives for a file antivirus has blocked
+        raise OSError(22, "Invalid argument", str(Path(root) / entries[0]["path"]))
+
+    built = ingest.build_manifest
+    monkeypatch.setattr(ingest, "build_manifest", blocked)
+    out = tmp_path / "stopped"
+    assert run(*arguments, "--out", out) == 2
+    said = capsys.readouterr().err
+    assert "Traceback" not in said and "run the same command with --finish" in said and "[shard_unreadable]" in said
+    assert "antivirus" in said and not (out / "manifest.json").exists() and (out / ingest.UNFINISHED).is_file()
+    assert run(*arguments, "--out", out) == 2 and "Run the same command with --finish" in capsys.readouterr().err
+    assert run(*arguments, "--out", out, "--finish") == 2, "still blocked: said again, and nothing is lost"
+    assert "[shard_unreadable]" in capsys.readouterr().err
+
+    monkeypatch.setattr(ingest, "build_manifest", built)
+    monkeypatch.setattr(ingest, "_expand", lambda sources: pytest.fail("nothing is converted or looked for again"))
+    assert run("convert", "--out", out, "--finish") == 0
+    printed = capsys.readouterr().out
+    assert "Nothing was converted again" in printed and wanted.id in printed
+    assert load_manifest(out / "manifest.json").id == wanted.id and not (out / ingest.UNFINISHED).exists()
+    verify_manifest(load_manifest(out / "manifest.json"), out)
+    assert run("convert", "--out", out, "--finish") == 2 and "the conversion is finished" in capsys.readouterr().err
+    monkeypatch.undo()
+
+    # A folder left by a version that kept nothing: the shards themselves say where each record came from.
+    old = tmp_path / "old"
+    shutil.copytree(tmp_path / "whole" / "shards", old / "shards")
+    assert run(*arguments, "--out", old, "--finish") == 0
+    assert load_manifest(old / "manifest.json").id == wanted.id, "the manifest the conversion would have written"
+    plain = tmp_path / "plain"
+    assert run("convert", raw, "--license", "CC-BY-4.0", "--map", "text=body", "--out", plain) == 0
+    shutil.copytree(plain / "shards", tmp_path / "plain-old" / "shards")
+    assert run("convert", "--out", tmp_path / "plain-old", "--finish") == 0
+    assert load_manifest(tmp_path / "plain-old" / "manifest.json").id == load_manifest(plain / "manifest.json").id
+    capsys.readouterr()
+    assert run("convert", "--out", tmp_path / "nothing", "--finish") == 2 and "holds no shards" in capsys.readouterr().err
+    assert run("convert", "--finish") == 2 and "--finish needs the folder" in capsys.readouterr().err

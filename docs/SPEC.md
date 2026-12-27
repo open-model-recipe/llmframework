@@ -17,6 +17,7 @@ for each way of training. This document is the rules.
 3. **A missing library** is reported by name with how to install it, not as a traceback
    (§2.1).
 4. **A `generate` command** (§2.1) loads a model and writes text with it in the terminal.
+5. **A conversion that stops at its manifest** is finished from its shards (§5, `I22`).
 
 ## What changed from v0.16
 
@@ -233,7 +234,7 @@ nothing was produced, 2 it could not be done (the reason is printed with its cod
 library the command needs that is not installed is such a reason (`backend_unavailable`):
 it is named, with how to install it, and no traceback is printed.
 
-- `convert PATH... [--out DIR] [--license ID] [--format NAME] [--set NAME=VALUE]... [--map NAME=FIELD]... [--max-chars N] [--root DIR] [--json]`:
+- `convert PATH... [--out DIR] [--license ID] [--format NAME] [--set NAME=VALUE]... [--map NAME=FIELD]... [--max-chars N] [--root DIR] [--json] [--finish]`:
   §5 for the files and folders named, into `DIR` (default: `H2`). Prints what was converted, the manifest
   id, every shard, every rejection, how many long documents were split (`I15`), the
   length of the longest text record, every notice (`I17`), and what was left out, by
@@ -862,6 +863,17 @@ bytes. Text is normalised to NFC with `\n` line endings and no control character
   stream and MUST NOT be unpacked to disk. `.7z` is read by the 7-Zip program; without
   one the conversion is refused before anything is written, and a `.7z` of many files
   is unpacked to a temporary folder that is removed afterwards.
+- `I22` **A conversion that stops at its manifest.** The manifest is written last, from
+  the shards as they are read back. If one cannot be read (antivirus that has blocked a
+  file of text from the web is the usual cause), the conversion fails with
+  `shard_unreadable`, says so without a traceback, and leaves the shards and a file
+  (`conversion-unfinished.json`) holding what the manifest is made of. `convert --finish`,
+  given the folder or the command as it was typed, then writes the manifest and removes
+  that file: nothing is converted and no source is read. For a folder that has shards
+  and neither file, what the manifest is made of is rebuilt from the shards' own records
+  (their sources, extractors and whether they were split), and a collection's options
+  from the command's. The manifest MUST be the one the conversion would have written. A
+  folder that has its manifest, or no shards, is refused.
 
 The options a collection was converted with are in the lineage of every shard that holds
 its records, and so in the manifest id (`I2`); a file named by an option is recorded by

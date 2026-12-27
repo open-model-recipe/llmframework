@@ -89,7 +89,7 @@ def _convert(args: argparse.Namespace) -> int:
             raise ValueError("--license, --format, --map and --set apply to the paths on the command line; "
                              "in a sources file each source carries its own")  # fmt: skip
         sources += _listed_sources(Path(args.sources))
-    if not sources:
+    if not sources and not args.finish:
         raise ValueError("nothing to convert: name files or folders, or give --sources")
     missing = [str(source.path) for source in sources if not source.path.exists()]
     if missing:
@@ -97,9 +97,19 @@ def _convert(args: argparse.Namespace) -> int:
     if args.max_chars < 0:
         raise ValueError("--max-chars is a number of characters; 0 never splits")
     out = args.out
+    if out is None and args.finish and not sources:
+        raise ValueError("--finish needs the folder whose conversion to finish: give --out DIR, or the command as it was typed")
     if out is None:  # the folder that belongs to where the raw data is: raw/x -> data/x, raw-held-out/x -> eval/x
         named = [Path(path) for path in args.paths] + ([Path(args.sources)] if args.sources else [])
         out = fetch.converted_folder(named, held_out=(options or {}).get("part") == "held_out").as_posix()
+    if args.finish:  # the shards are there and the manifest is not: nothing is converted
+        from llmframework.ingest import finish
+
+        manifest = finish(Path(out), sources, root=None if args.root is None else Path(args.root), max_chars=args.max_chars)
+        records = sum(shard.records for shard in manifest.shards)
+        print(f"Finished the conversion in {Path(out).as_posix()}: {records} records in {len(manifest.shards)} shard(s). "
+              f"Nothing was converted again.\n  manifest: {manifest.id}")  # fmt: skip
+        return 0 if records else 1
     corpora.progress = None if args.json else lambda text: print(text, file=sys.stderr, flush=True)
     try:
         report = convert(sources, Path(out), root=None if args.root is None else Path(args.root), max_chars=args.max_chars)
@@ -744,6 +754,9 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--root", metavar="DIR", help="the folder source paths are recorded relative to "
                      "(default: the deepest folder that contains every input)")  # fmt: skip
     one.add_argument("--json", action="store_true", help="print the result as JSON")
+    one.add_argument("--finish", action="store_true",
+                     help="finish a conversion that wrote its shards and stopped before its manifest (a shard could not "
+                          "be read back): give the command as it was typed, and nothing is converted again")  # fmt: skip
     one.set_defaults(run=_convert)
 
     two = commands.add_parser(

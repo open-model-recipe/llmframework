@@ -1292,7 +1292,10 @@ def convert(
     """
     out_dir = Path(out_dir)
     if (out_dir / "shards").exists() and any((out_dir / "shards").iterdir()):
-        raise ManifestError(f"{out_dir} already contains shards", codes=["output_not_empty"])
+        unfinished = "" if (out_dir / "manifest.json").exists() else (
+            ", and no manifest: a conversion stopped there after writing them. Run the same command with --finish to "
+            "write its manifest without converting again")  # fmt: skip
+        raise ManifestError(f"{out_dir} already contains shards{unfinished}", codes=["output_not_empty"])
 
     files = _expand(sources)
     names = _relative_names(files, root, [Path(os.path.abspath(source.path)) for source in sources
@@ -1383,11 +1386,94 @@ def convert(
     for license_id in sorted(writers):
         writers[license_id].close()
         entries += writers[license_id].entries
-    manifest = build_manifest(out_dir, entries)  # UNKNOWN licences are quarantined here (I6)
     out_dir.mkdir(parents=True, exist_ok=True)
-    save_manifest(manifest, out_dir / "manifest.json")
+    # What the manifest is made of, kept until it is written: if a shard cannot be read
+    # back, the conversion is finished later from this and the shards (I22).
+    (out_dir / UNFINISHED).write_text(json.dumps({"entries": entries}, indent=2) + "\n", encoding="utf-8")
+    manifest = _manifest_of(out_dir, entries)  # UNKNOWN licences are quarantined here (I6)
     return IngestReport(manifest, len(files), converted, records, tuple(rejections), tuple(notices), split, longest,
                         dict(sorted(left_out.items())), passed_over)  # fmt: skip
+
+
+UNFINISHED = "conversion-unfinished.json"  # in a folder whose shards are written and whose manifest is not
+
+
+def _manifest_of(out_dir: Path, entries: Sequence[Mapping[str, Any]]) -> Manifest:
+    """Build the manifest of the shards in ``out_dir`` and write it. A shard that cannot
+    be read back is said plainly, with how to go on: nothing has to be converted again."""
+    try:
+        manifest = build_manifest(out_dir, entries)
+    except OSError as error:
+        raise ManifestError(
+            f"the shards are written, but one could not be read back to finish the manifest: {error}. "
+            f"Nothing has to be converted again: when the file can be read, run the same command with --finish. "
+            f"On Windows, \"Invalid argument\" or \"Permission denied\" for a file that was just written usually "
+            f"means antivirus has blocked it, because text from the web can hold what a scanner takes for malware: "
+            f"look in Windows Security, under Protection history",
+            codes=["shard_unreadable"],
+        ) from None
+    save_manifest(manifest, out_dir / "manifest.json")
+    with contextlib.suppress(OSError):
+        (out_dir / UNFINISHED).unlink()
+    return manifest
+
+
+def finish(out_dir: Path, sources: Sequence[Source] = (), *, root: Path | None = None,
+           max_chars: int = DEFAULT_MAX_CHARS) -> Manifest:  # fmt: skip
+    """Write the manifest of a conversion that wrote its shards and then stopped (I22).
+
+    What the manifest is made of is read from the file the conversion left; a folder
+    written before there was such a file has it rebuilt from the shards themselves, whose
+    records carry where each came from. ``sources``, the ones the conversion was given,
+    are then needed only for a collection's options, which records do not carry.
+    Nothing is converted, and no source is read."""
+    out_dir = Path(out_dir)
+    shards = sorted((out_dir / "shards").glob("*.jsonl")) if (out_dir / "shards").is_dir() else []
+    if (out_dir / "manifest.json").exists():
+        raise ManifestError(f"{out_dir} has its manifest: the conversion is finished", codes=["output_not_empty"])
+    if not shards:
+        raise ManifestError(f"{out_dir} holds no shards: there is no conversion to finish", codes=["nothing_to_finish"])
+    try:
+        entries = json.loads((out_dir / UNFINISHED).read_text(encoding="utf-8"))["entries"]
+    except (OSError, ValueError, KeyError, TypeError):
+        entries = None
+    if entries is None:
+        told: dict[str, dict[str, Any]] = {}
+        if sources:
+            files = _expand(sources)
+            names = _relative_names(files, root, [Path(os.path.abspath(source.path)) for source in sources
+                                                  if source.format in CORPORA and Path(source.path).is_dir()])  # fmt: skip
+            for file in files:
+                corpus = _corpus(file.format)
+                if corpus is not None:
+                    told[names[file.path]] = {corpus.name: corpus.recorded(file.options)}
+        entries = []
+        try:
+            for shard in shards:
+                lineage: dict[str, Any] = {"sources": [], "extractors": {}}
+                license_id = None
+                with open(shard, "rb") as lines:
+                    for line in lines:
+                        if not line.strip():
+                            continue
+                        source = json.loads(line)["source"]
+                        license_id = license_id or source.get("license") or UNKNOWN_LICENSE
+                        origin = {"path": source["path"], "sha256": source["sha256"]}
+                        if not lineage["sources"] or lineage["sources"][-1] != origin:
+                            lineage["sources"].append(origin)
+                            if origin["path"] in told:
+                                lineage.setdefault("options", {}).update(told[origin["path"]])
+                        lineage["extractors"][source["extractor"]] = source["extractor_version"]
+                        if "parts" in source:
+                            lineage["split"] = {"max_chars": max_chars, "version": SPLITTER_VERSION}
+                entries.append({"path": f"shards/{shard.name}", "license": license_id, "lineage": lineage})
+        except (ValueError, KeyError, TypeError):
+            raise ManifestError(f"{shard} is not a shard this tool wrote, or is cut short: convert again into a new folder",
+                                codes=["shard_unreadable"]) from None  # fmt: skip
+        except OSError as error:
+            raise ManifestError(f"{shard} cannot be read ({error}). If antivirus has blocked or removed it, allow or "
+                                f"restore it there first, then run this again", codes=["shard_unreadable"]) from None  # fmt: skip
+    return _manifest_of(out_dir, entries)
 
 
 def read_records(manifest: Manifest, root: Path) -> Iterator[dict]:
