@@ -54,6 +54,7 @@ src/llmframework/
   manifest.py        Shard, Manifest, build / save / load / verify, licence selection
   ingest.py          Source, convert(): raw files → shards + manifest; the four kinds of record
   corpora.py         converters for collections: a Stack Exchange dump, Project Gutenberg, documentation of repositories
+  fetch.py           the fixed folders for raw and converted data, and the download of the most-starred GitHub repositories
   recipe.py          parse_recipe() static validation; preflight() against the world
   estimate.py        Workload, Hardware, estimate(), recommend()
   census.py          TokenCensus: tokens per shard for one tokenizer, kept beside the manifest
@@ -107,6 +108,7 @@ tests/
   test_ternary_experts.py     X1–X6: ternary experts on each architecture, trained by the backend, and packed
   test_ingest_split.py        I15–I17: long documents split, PDF text cleaned, badly read files named
   test_corpora.py             I18–I20: a Stack Exchange dump, Project Gutenberg texts, the documentation of repositories
+  test_fetch.py               H1–H7: the fixed folders, and fetching repositories from a stand-in for GitHub
   test_template.py            W1–W5: the recipe command, and install.py
   test_archives.py            I21: sources that are archives (.zip, .tar, .7z)
   test_cli.py                 the command line

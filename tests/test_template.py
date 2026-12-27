@@ -337,7 +337,7 @@ def test_a_clone_that_cannot_be_written_to_is_installed_from_a_copy(installer, m
 def test_the_container_image_is_installed_by_the_same_script(installer):
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "RUN python /opt/llmframework/install.py" in dockerfile and "install.py /opt/llmframework/" in dockerfile
-    assert "gcc 7zip" in dockerfile, "the image can read a .7z archive"
+    assert "gcc libc6-dev 7zip" in dockerfile, "the image can compile a GPU kernel and read a .7z archive"
 
 
 def test_the_gpu_kernels_for_matmulfree_models_are_installed_where_they_can_run(installer):

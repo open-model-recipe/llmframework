@@ -194,7 +194,7 @@ def test_links_between_the_documents_lead_somewhere():
 
 def test_the_container_image_holds_the_commands_the_documents_run_in_it():
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-    assert 'ENTRYPOINT ["llmframework"]' in dockerfile and "WORKDIR /work" in dockerfile and "gcc" in dockerfile
+    assert 'ENTRYPOINT ["llmframework"]' in dockerfile and "WORKDIR /work" in dockerfile and "gcc libc6-dev" in dockerfile
     for script in re.findall(r"llmframework (/opt/llmframework/\S+)", README):
         assert (ROOT / script.removeprefix("/opt/llmframework/")).is_file(), script
         assert "COPY scripts /opt/llmframework/scripts" in dockerfile

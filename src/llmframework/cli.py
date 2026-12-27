@@ -3,6 +3,7 @@
 ``convert``   raw files → shards and a manifest. Prints the manifest id a recipe pins.
 ``describe``  a checkpoint directory or a tokenizer → the values a recipe pins for it.
 ``train``     a recipe and its data → a trained model, stage by stage.
+``fetch``     published raw data (the most-starred GitHub repositories) → the raw folders.
 
 Estimating is still done from Python (see the README).
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 from collections import Counter
 from pathlib import Path
@@ -20,7 +22,7 @@ from typing import Any, Sequence
 from llmframework.backends.base import stage_method
 from llmframework.errors import RecipeError
 from llmframework.census import BYTES_PER_TOKEN
-from llmframework import corpora
+from llmframework import corpora, fetch
 from llmframework.ingest import CORPORA, DEFAULT_MAX_CHARS, FORMATS, IngestReport, Source, convert, record_text
 from llmframework.manifest import load_manifest
 from llmframework.recipe import ROUTED_TRANSFORMS, Recipe, parse_recipe
@@ -94,13 +96,58 @@ def _convert(args: argparse.Namespace) -> int:
         raise ValueError(f"no such file or folder: {', '.join(missing)}")
     if args.max_chars < 0:
         raise ValueError("--max-chars is a number of characters; 0 never splits")
+    out = args.out
+    if out is None:  # the folder that belongs to where the raw data is: raw/x -> data/x, raw-held-out/x -> eval/x
+        named = [Path(path) for path in args.paths] + ([Path(args.sources)] if args.sources else [])
+        out = fetch.converted_folder(named, held_out=(options or {}).get("part") == "held_out").as_posix()
     corpora.progress = None if args.json else lambda text: print(text, file=sys.stderr, flush=True)
     try:
-        report = convert(sources, Path(args.out), root=None if args.root is None else Path(args.root), max_chars=args.max_chars)
+        report = convert(sources, Path(out), root=None if args.root is None else Path(args.root), max_chars=args.max_chars)
     finally:
         corpora.progress = None
-    print(json.dumps(_as_json(report, args.out), indent=2) if args.json else _as_text(report, args.out))
+    print(json.dumps(_as_json(report, out), indent=2) if args.json else _as_text(report, out))
     return 0 if report.records else 1
+
+
+def _megabytes(size: int) -> str:
+    return f"{size / 1e9:.1f} GB" if size >= 1e9 else f"{size / 1e6:.1f} MB"
+
+
+def _fetch(args: argparse.Namespace) -> int:
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or None  # used for GitHub's search only; never written
+    licenses = [name for given in args.license for name in given.split(",") if name.strip()] or None
+    wanted = dict(language=args.language, topic=args.topic, min_stars=args.min_stars)
+    if args.list:
+        listed = fetch.search(args.top, token=token, **wanted)
+        chosen, skipped = fetch.select(listed, licenses=licenses, max_mb=args.max_mb)
+        aside = fetch.held_out(chosen, args.held_out_every)
+        for repository in listed:
+            note = skipped.get(repository.name) or ("held out" if repository.name in aside else "")
+            print(f"{repository.stars:>8}  {repository.license or '-':<18} {repository.name}" + (f"   ({note})" if note else ""))
+        print(f"\n{len(chosen)} of {len(listed)} would be downloaded, {len(aside)} of them held out. Nothing was downloaded.")
+        return 0 if chosen else 1
+    report = fetch.fetch_github(args.top, licenses=licenses, max_mb=args.max_mb, held_out_every=args.held_out_every, token=token,
+                                say=lambda text: print(text, file=sys.stderr, flush=True), **wanted)  # fmt: skip
+    have = len(report.fetched) + len(report.kept)
+    raw, aside = f"{fetch.RAW}/{fetch.FOLDER}", f"{fetch.RAW_HELD_OUT}/{fetch.FOLDER}"
+    lines = [f"Downloaded {len(report.fetched)} repositories ({_megabytes(report.bytes)})"
+             + (f"; {len(report.kept)} were already there" if report.kept else "") + f". GitHub listed {report.listed}."]
+    if have:
+        lines.append(f"They are in {raw}" + (f", and {len(report.held_out)} kept aside to judge a model with are in {aside}" if report.held_out else "") + ".")
+    if report.skipped:
+        reasons = Counter(reason.split(":")[0].split(",")[0] for reason in report.skipped.values())
+        lines += ["", f"Left out ({len(report.skipped)}):"] + [f"  {count:>4}  {reason}" for reason, count in reasons.most_common()]
+    if have:
+        counted = Counter(entry["license"] for folder in (raw, aside) for entry in fetch.listed_sources(Path(folder)))
+        lines += ["", "Licences (a recipe's data.licenses lists the ones you accept): "
+                  + ", ".join(f"{name} {count}" for name, count in counted.most_common())]
+        lines += ["", "Convert their documentation with:", f"  python -m llmframework convert --sources {raw}/{fetch.SOURCES_FILE}"]
+        if report.held_out:
+            lines.append(f"  python -m llmframework convert --sources {aside}/{fetch.SOURCES_FILE}")
+    print("\n".join(lines))
+    if report.stopped:
+        print(f"\nstopped early: {report.stopped}", file=sys.stderr)
+    return 0 if have and not report.stopped else 1
 
 
 def _as_json(report: IngestReport, out: str) -> dict[str, Any]:
@@ -515,7 +562,9 @@ def parser() -> argparse.ArgumentParser:
     )  # fmt: skip
     one.add_argument("paths", nargs="*", metavar="PATH", help="what to convert, wherever it is: a file, a folder (every file under it), "
                      "or an archive of either (.zip, .tar, .tar.gz, .7z)")  # fmt: skip
-    one.add_argument("--out", required=True, metavar="DIR", help="the folder to write to; it must not already hold shards")
+    one.add_argument("--out", metavar="DIR",
+                     help="the folder to write to; it must not already hold shards. Default: the folder that belongs to "
+                          "where the raw data is: raw/NAME is converted into data/NAME, raw-held-out/NAME into eval/NAME")  # fmt: skip
     one.add_argument("--license", metavar="ID", help="the licence of these files, as an SPDX identifier such as "
                      "Apache-2.0 or CC-BY-4.0 (or LicenseRef-<name>). Without it they are quarantined")  # fmt: skip
     one.add_argument("--format", choices=FORMATS,
@@ -603,6 +652,33 @@ def parser() -> argparse.ArgumentParser:
                       help="store everything but the experts in this precision (default: as it is). The reference backend "
                            "writes float32: float16 or bfloat16 halves that")  # fmt: skip
     five.set_defaults(run=_pack)
+
+    six = commands.add_parser(
+        "fetch",
+        help="download published raw data into raw/: the most-starred GitHub repositories",
+        description="Download raw training data from where it is published. github: the most-starred public "
+                    "repositories that match, each as the archive of its default branch, into raw/github, with one "
+                    "in every few kept aside in raw-held-out/github. Each folder gets a sources.json that records "
+                    "every repository's own licence, for `convert --sources`, which reads their documentation "
+                    "files. A repository with no licence GitHub can name is left out. Run the same command again "
+                    "to continue: what is already there is kept.",
+        epilog="Example:  llmframework fetch github --top 200 --language python --license MIT,Apache-2.0,BSD-3-Clause\n"
+               "then:     llmframework convert --sources raw/github/sources.json\n"
+               "A GITHUB_TOKEN in the environment raises GitHub's limit on searches; it is sent to GitHub's search only.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )  # fmt: skip
+    six.add_argument("source", choices=("github",), help="where from")
+    six.add_argument("--top", type=int, required=True, metavar="N", help=f"how many repositories, most stars first (at most {fetch.MOST})")
+    six.add_argument("--language", metavar="NAME", help="only repositories mostly in this language, e.g. python")
+    six.add_argument("--topic", metavar="NAME", help="only repositories with this topic, e.g. machine-learning")
+    six.add_argument("--min-stars", type=int, default=1, metavar="N", help="only repositories with at least this many stars")
+    six.add_argument("--license", action="append", default=[], metavar="ID[,ID]",
+                     help="only repositories under one of these licences (SPDX identifiers). Default: any licence GitHub can name")  # fmt: skip
+    six.add_argument("--max-mb", type=int, default=500, metavar="N", help="leave out a repository larger than this (default 500)")
+    six.add_argument("--held-out-every", type=int, default=10, metavar="N",
+                     help="one repository in this many goes to raw-held-out/github (default 10; 0 keeps none aside)")  # fmt: skip
+    six.add_argument("--list", action="store_true", help="only list what would be downloaded")
+    six.set_defaults(run=_fetch)
 
     three = commands.add_parser(
         "train",

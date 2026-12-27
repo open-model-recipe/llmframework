@@ -239,7 +239,7 @@ def report(state: dict, compiler: bool, linux: bool) -> tuple[str, bool]:
     if missing:
         lines.append(f"Not ready: {', '.join(missing)} missing. Run `python install.py` again and read what pip prints.")
     else:
-        lines.append("Ready. Commands are typed as:  python -m llmframework <command>   (convert, recipe, train, pack, describe)")
+        lines.append("Ready. Commands are typed as:  python -m llmframework <command>   (fetch, convert, recipe, train, pack, describe)")
     return "\n".join(lines), not missing
 
 

@@ -1,12 +1,20 @@
 # llmframework — specification
 
-**Version 0.16.** Everything described here is implemented and tested unless it says
+**Version 0.17.** Everything described here is implemented and tested unless it says
 otherwise. Not implemented: backends other than the reference and LLaMA-Factory backends
 (§12), the `depth_upscale` transform, and a command for estimating (§2.1).
 
 The README is where to start: it shows how to install, convert data, write a recipe and
 train, and which stages and methods to choose; `WALKTHROUGHS.md` has a complete example
 for each way of training. This document is the rules.
+
+## What changed from v0.16
+
+1. **Fixed folders** (§2.2, `H1`–`H2`): raw data is in `raw/` and `raw-held-out/`,
+   converted data in `data/` and `eval/`; `convert` without `--out` writes to the folder
+   that belongs to what it was given.
+2. **A `fetch` command** (§2.2, `H3`–`H7`) downloads the most-starred GitHub
+   repositories that match a search into the raw folders, with each one's licence.
 
 ## What changed from v0.15
 
@@ -213,8 +221,8 @@ project and everything its commands need into the Python that runs it.
 `llmframework <command>`, or `python -m llmframework <command>`. Exit status: 0 done, 1
 nothing was produced, 2 it could not be done (the reason is printed with its code).
 
-- `convert PATH... --out DIR [--license ID] [--format NAME] [--set NAME=VALUE]... [--map NAME=FIELD]... [--max-chars N] [--root DIR] [--json]`:
-  §5 for the files and folders named, into `DIR`. Prints what was converted, the manifest
+- `convert PATH... [--out DIR] [--license ID] [--format NAME] [--set NAME=VALUE]... [--map NAME=FIELD]... [--max-chars N] [--root DIR] [--json]`:
+  §5 for the files and folders named, into `DIR` (default: `H2`). Prints what was converted, the manifest
   id, every shard, every rejection, how many long documents were split (`I15`), the
   length of the longest text record, every notice (`I17`), and what was left out, by
   reason (`I1`). A path is a file, a folder or an archive (`I21`), anywhere on the machine.
@@ -224,6 +232,8 @@ nothing was produced, 2 it could not be done (the reason is printed with its cod
   (`path`, `license`, `format`, `mapping`, `options`) for inputs that differ; its paths
   are relative to the file. The raw files are never changed, and a folder that already holds shards is
   never written over.
+- `fetch github --top N [--language NAME] [--topic NAME] [--min-stars N] [--license ID[,ID]]... [--max-mb N] [--held-out-every N] [--list]`:
+  downloads raw data into the raw folders (§2.2).
 - `recipe --data DIR... (--checkpoint [NAME=]DIR | --tokenizer FILE) [--eval DIR...] [--name NAME] [--method lora|qlora|full] [--max-seq-len N] [--batch-size N] [--max-gpu-hours H] [--moe EXPERTS] [--ternary-experts EXPERTS] [--matmulfree] [--d-model N] [--n-layers N] [--n-heads N] [--out FILE]`:
   writes a recipe (YAML, or JSON if `FILE` ends in `.json`; default `recipe.yaml`) and
   prints its stages and the `train` command for it.
@@ -274,6 +284,47 @@ project folder is mounted.
 
 Estimating is run from Python. Pinned ids SHOULD be quoted in YAML: an id made only of
 digits would otherwise be read as a number.
+
+### 2.2 Where things go, and fetching
+
+- `H1` **The folders.** In a project folder, raw training data is in `raw/`, raw data
+  kept aside to judge a model with in `raw-held-out/`, converted training data in
+  `data/` and converted held-out data in `eval/`. `fetch` writes only under the first
+  two; no command changes a file in them once it is written, except `fetch` its own
+  two lists (`H6`).
+- `H2` **`convert` without `--out`** writes to the folder that belongs to what it was
+  given, relative to the current folder: what is under `raw/` goes to `data/NAME` and
+  what is under `raw-held-out/` to `eval/NAME`, where `NAME` is the first file or folder
+  below the raw folder, a file's without its endings; the whole of `raw` goes to `data`
+  itself, and of `raw-held-out` to `eval`. A `--sources` file counts as a source for
+  this. The held-out part of a collection (`part=held_out`) goes under `eval/`. Sources
+  that are elsewhere, or that would go to more than one folder, are refused with what to
+  do; `--out` always wins.
+- `H3` **`fetch github`** asks GitHub's repository search for the `--top` most-starred
+  public repositories that are not archived and match `--language`, `--topic` and
+  `--min-stars`, most stars first; at most 1000, which is all the search lists for one
+  query. It names itself to GitHub as `llmframework` and sends nothing about the user.
+  A `GITHUB_TOKEN` (or `GH_TOKEN`) in the environment is sent with the search only, and
+  is never written.
+- `H4` **What is used.** A repository whose licence GitHub cannot name as an SPDX
+  identifier is left out, as is one whose licence `--license` does not list, and one
+  that GitHub reports as larger than `--max-mb` or whose archive turns out to be. The
+  command says how many were left out, by reason.
+- `H5` **What is written.** The archive of each repository's default branch, as GitHub
+  serves it, to `raw/github/OWNER__NAME.tar.gz`; one repository in every
+  `--held-out-every` (the last of each such run down the list of those used; 0: none)
+  to `raw-held-out/github/` instead. An archive is written whole or not at all, and
+  nothing is unpacked.
+- `H6` **The two lists.** Each of the two folders holds `repositories.json` (for each
+  archive there: `name`, `url`, `stars`, `license`, `branch`, `file`, `bytes`,
+  `sha256`) and `sources.json` (for each: `path`, `license`, `format: docs`), which
+  `convert --sources` reads, so every record carries its repository's licence and a
+  recipe's allow-list decides what is trained on (`M7`, `P7`). Both are rewritten by
+  every run, and list what is in the folder.
+- `H7` **Continuing.** An archive already there with the size its list records is not
+  downloaded again. When GitHub refuses requests (403, 429) or the connection fails, the
+  run stops, keeps what it has, says to run the same command again, and exits with 1.
+  `--list` prints what would be downloaded and downloads nothing.
 
 ## 3. Initialization modes
 

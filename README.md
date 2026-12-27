@@ -18,6 +18,10 @@ What works today, and where it has been run:
   that fit a stage's context, and PDF text is cleaned of headers, footers and hyphenation.
   Three collections have a converter of their own: a Stack Exchange data dump (questions
   and answers), Project Gutenberg books, and the documentation of Git repositories.
+- **Fetching**: one command downloads the most-starred GitHub repositories that match a
+  search, each with its own licence recorded, ready to convert.
+- **Fixed folders**: raw data is in `raw/` and `raw-held-out/`, converted data in `data/`
+  and `eval/`, and `convert` writes to the one that belongs to what it was given.
 - **One install command** that brings in everything and checks it, GPU included.
 - **Recipes**: written for you from your data and model by one command, and validated
   before any compute is spent; several stages, each with its own data if needed.
@@ -85,7 +89,7 @@ Installed with this Python:
   ...
 GPU: NVIDIA GeForce GTX 1080 Ti. PyTorch can train on it.
 
-Ready. Commands are typed as:  python -m llmframework <command>   (convert, recipe, train, pack, describe)
+Ready. Commands are typed as:  python -m llmframework <command>   (fetch, convert, recipe, train, pack, describe)
 ```
 
 | Option | Use it when |
@@ -146,18 +150,35 @@ recipe are in [docs/WALKTHROUGHS.md](docs/WALKTHROUGHS.md).
 You need raw files and a model to adapt: a folder in the `transformers` layout, holding
 `config.json`, the weights and `tokenizer.json`. A model from the Hugging Face Hub is
 downloaded into one with `hf download <model name> --local-dir checkpoints/base-model`.
-The folders can be anywhere; this example uses:
+A project is one folder, and what is in it has a fixed place:
 
 ```
 my-project/
-  raw/            your files, in any folders you like: never changed by the tool
-  raw-held-out/   a small set of files kept aside to judge the result
+  raw/            raw training data: your files, in any folders you like, and what `fetch` downloads. Never changed by the tool
+  raw-held-out/   raw data kept aside to judge the result
+  data/           converted training data, written by step 1 (`convert`)
+  eval/           converted held-out data, written by step 1
   checkpoints/base-model/     the model to adapt
-  data/           written by step 1
-  eval/           written by step 1
   recipe.yaml     written by step 2
   runs/           written by step 3
 ```
+
+Raw data always goes in `raw/` and `raw-held-out/`, and what is made of it in `data/`
+and `eval/`. Run commands from the project folder. `convert` then needs no `--out`: what
+is in `raw/` is converted into `data/`, and what is in `raw-held-out/` into `eval/`,
+under the name of the file or folder it was given:
+
+| Converted | Written to |
+|---|---|
+| `raw` (everything in it) | `data` |
+| `raw-held-out` | `eval` |
+| `raw/chats.jsonl` | `data/chats` |
+| `raw-held-out/chats.jsonl` | `eval/chats` |
+| `raw/stackoverflow.com.7z` | `data/stackoverflow.com` (and `eval/stackoverflow.com` with `--set part=held_out`) |
+| `--sources raw/github/sources.json` | `data/github` |
+
+`--out DIR` still names another folder, and is needed for raw data kept somewhere else.
+The examples below name it, so that each reads on its own.
 
 ### 1. Convert the raw files
 
@@ -178,7 +199,8 @@ several can be named:
 python -m llmframework convert D:/library/handbook.pdf D:/library/manuals D:/downloads/papers.zip --license CC-BY-4.0 --out data
 ```
 
-`--out` is a new folder that receives `manifest.json` and `shards/`. `--license` is the
+`--out` is a new folder that receives `manifest.json` and `shards/`; without it, the
+folder is [the one that belongs to the raw data](#quick-start-from-raw-files-to-a-trained-model). `--license` is the
 licence of those files (an SPDX identifier such as `Apache-2.0`, `MIT` or `CC-BY-4.0`, or
 `LicenseRef-<name>` for your own terms); files given no licence are converted but
 quarantined, and are never trained on.
@@ -688,7 +710,57 @@ repository's folder (`postgres/doc/src/sgml/mvcc.sgml`).
 
 Every project has its own licence. To record each, list the repositories in a
 [sources file](#several-sources-with-different-licences-or-layouts), one entry for each
-with its `license` and `"format": "docs"`.
+with its `license` and `"format": "docs"`. `fetch` writes that file for you:
+
+#### The most-starred GitHub repositories
+
+To use the documentation of many projects without choosing each, `fetch` downloads the
+most-starred public repositories that match a search and records each one's licence:
+
+```
+python -m llmframework fetch github --top 200 --language python --license MIT,Apache-2.0,BSD-3-Clause
+python -m llmframework convert --sources raw/github/sources.json
+python -m llmframework convert --sources raw-held-out/github/sources.json
+```
+
+The first command asks GitHub's search for the repositories, most stars first, and
+downloads the archive of each one's default branch into `raw/github/`. One in every ten
+goes to `raw-held-out/github/` instead, so a model is judged on projects it was not
+trained on. Each folder gets `sources.json`, which lists every archive with its
+repository's licence, and `repositories.json`, which says what each archive is: its
+repository, stars, branch, size and SHA-256. The other two commands convert the
+documentation files in them into `data/github` and `eval/github`. Nothing is unpacked.
+
+| Option | Default | Means |
+|---|---|---|
+| `--top N` | | How many repositories, most stars first. At most 1000: GitHub's search lists no more for one query |
+| `--language NAME` | any | Only repositories mostly in this language |
+| `--topic NAME` | any | Only repositories with this topic, such as `machine-learning` |
+| `--min-stars N` | `1` | Only repositories with at least this many stars |
+| `--license ID[,ID]` | any GitHub can name | Only repositories under one of these licences |
+| `--max-mb N` | `500` | A larger repository is left out |
+| `--held-out-every N` | `10` | One repository in this many is kept aside; `0` keeps none |
+| `--list` | | Only list what would be downloaded, with each one's stars and licence |
+
+Good to know:
+
+- **Licences.** A repository GitHub cannot name a licence for is left out: nothing says
+  its text may be used. Every other one is recorded under its own licence, and a recipe
+  trains only on the licences its `data.licenses` lists, so that list is where you decide
+  what you accept. The licence is the one GitHub detects for the repository; a project
+  may license its documentation differently, which this does not see.
+- **It is a download of whole repositories**, of which only the documentation is read:
+  `--list` first shows what a search would bring. The size GitHub reports includes a
+  repository's history, so an archive is usually much smaller than `--max-mb` assumes.
+- **It can be continued.** Run the same command again after it was stopped, or after
+  GitHub refused more requests for a while: what is already there is kept. Running it
+  with a larger `--top` adds to what is there.
+- **More than 1000**, or a mix: run it again with another `--language` or `--topic`.
+- **No account is needed.** Without one GitHub allows ten searches a minute, which is
+  enough. If the environment has a `GITHUB_TOKEN`, it is sent with the search, to GitHub
+  only, and never written anywhere.
+- It has been run against GitHub for a listing only. Downloads have been tried against a
+  stand-in for GitHub, not the site itself.
 
 ### The four kinds of record
 
@@ -1146,7 +1218,10 @@ docker run --rm --gpus all --entrypoint python llmframework /opt/llmframework/sc
 If training fails with "Failed to find C compiler": on a GPU, PyTorch compiles some
 kernels on first use. The backend switches that off, and the report says under
 `kernels_compiled_at_run_time` whether that was enough on your PyTorch; if it was not,
-install a C compiler (the container image has one).
+install a C compiler (the container image has one). If it fails with
+"stdlib.h: No such file or directory", the compiler is there but the C library's headers
+are not: on Debian or Ubuntu, `apt install libc6-dev` (the image has them too; an image
+built before they were added needs `docker build` again).
 
 ## Checking a GPU
 

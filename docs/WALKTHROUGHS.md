@@ -466,6 +466,10 @@ README says [why this order](../README.md#from-the-data-you-have-to-the-stages).
 | `raw/source_docs/` | A folder for each repository | `git clone` each one into it; the README shows a sparse checkout that fetches only the documentation |
 | `raw/stackoverflow.com.7z` | The site's data dump, as downloaded | Nothing is unpacked; reading a `.7z` needs the 7-Zip program. Read the terms the dump was downloaded under first: they may not allow training a model |
 
+(To use the most-starred repositories on GitHub in place of ones you clone, see
+[the README](../README.md#the-most-starred-github-repositories): `fetch` downloads them,
+keeps some aside and records each one's licence.)
+
 For the held-out sets, move a few books and one repository to `raw-held-out/gutenberg/`
 and `raw-held-out/source_docs/`. The Stack Overflow questions divide themselves:
 `part=training` and `part=held_out` share no question.
