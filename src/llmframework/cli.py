@@ -719,6 +719,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         said = str(error).replace("pass resume=True", "add --resume")  # the run loop speaks to Python callers
         print(f"error: {said}" + (f" [{', '.join(codes)}]" if codes else ""), file=sys.stderr)
         return 2
+    except ImportError as error:
+        missing = (getattr(error, "name", None) or "").split(".")[0]
+        if not missing or missing == "llmframework":
+            raise  # a fault of this project's own, not a library that is absent
+        print(f"error: this command needs the Python package '{missing}', which is not installed in this Python. "
+              "Install everything the project uses with `python install.py`, or run the same command in the "
+              "container image, which has it: docker run --rm -v ${PWD}:/work llmframework COMMAND ... "
+              "[backend_unavailable]", file=sys.stderr)  # fmt: skip
+        return 2
     except KeyboardInterrupt:
         print("\nstopped. Run the same command with --resume to continue from the last checkpoint.", file=sys.stderr)
         return 130

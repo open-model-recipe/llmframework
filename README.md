@@ -1245,6 +1245,7 @@ says why and stops.
 
 | What you see | Cause | What to do |
 |---|---|---|
+| "this command needs the Python package '...', which is not installed in this Python" | Only `convert` and `fetch` run without the libraries: `describe`, `recipe`, `train` and `pack` need them, and this Python does not have them | Run `python install.py`, or run the command in the container image: `docker run --rm --gpus all -v ${PWD}:/work llmframework COMMAND ...` |
 | `pip` fails with a path-length `OSError` (Windows) | The Microsoft Store Python installs into a very long path | Create a virtual environment in a short path and install there: `python -m venv C:\llmvenv`, then `C:\llmvenv\Scripts\python install.py` |
 | "PyTorch is a CPU-only build" | On Windows `pip install torch` installs the CPU build | Install again, naming a CUDA build: `python install.py --torch "..."` with what [pytorch.org](https://pytorch.org/get-started/locally/) gives for your card (`torch`, `torchvision` and `torchaudio` together) |
 | "An Application Control policy has blocked this file" | Windows Smart App Control, or an organisation's policy, blocks PyTorch's library. It applies to administrators too | Use the container image ([Install](#install)), or WSL2. Turning Smart App Control off may not be reversible without reinstalling Windows, so it is not suggested |

@@ -219,7 +219,9 @@ project and everything its commands need into the Python that runs it.
   fails.
 
 `llmframework <command>`, or `python -m llmframework <command>`. Exit status: 0 done, 1
-nothing was produced, 2 it could not be done (the reason is printed with its code).
+nothing was produced, 2 it could not be done (the reason is printed with its code). A
+library the command needs that is not installed is such a reason (`backend_unavailable`):
+it is named, with how to install it, and no traceback is printed.
 
 - `convert PATH... [--out DIR] [--license ID] [--format NAME] [--set NAME=VALUE]... [--map NAME=FIELD]... [--max-chars N] [--root DIR] [--json]`:
   §5 for the files and folders named, into `DIR` (default: `H2`). Prints what was converted, the manifest

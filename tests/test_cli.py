@@ -1,6 +1,7 @@
 """The command line (``llmframework.cli``): convert raw files, describe what a recipe pins."""
 
 import json
+import sys
 
 import pytest
 
@@ -128,6 +129,17 @@ CAPABILITIES = {
     "llamafactory": frozenset({"base", "scratch", "dense", "full", "lora", "qlora", "pretrain", "sft", "dpo", "kto",
                                "reward_model"}),
 }  # fmt: skip
+
+
+def test_a_library_that_is_not_installed_is_named_with_what_to_do(tmp_path, capsys, monkeypatch):
+    folder = tmp_path / "model"
+    folder.mkdir()
+    (folder / "tokenizer.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "tokenizers", None)  # as if it had never been installed
+    assert run("describe", folder / "tokenizer.json") == 2
+    said = capsys.readouterr().err
+    assert "needs the Python package 'tokenizers'" in said and "python install.py" in said and "docker run" in said
+    assert "Traceback" not in said and "[backend_unavailable]" in said
 
 
 def test_the_capabilities_this_test_assumes_are_the_backends_own():
