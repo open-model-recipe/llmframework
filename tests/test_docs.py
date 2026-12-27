@@ -2,6 +2,7 @@
 and the commands it tells them to type exist."""
 
 import re
+import shlex
 from pathlib import Path
 
 import pytest
@@ -46,7 +47,8 @@ def test_every_command_in_the_readme_is_one_the_tool_has():
     commands = re.findall(r"^python -m llmframework (.+)$", README, re.MULTILINE)
     assert len(commands) >= 4
     for command in commands:
-        parser().parse_args(command.split())  # exits with an error if an option does not exist
+        # Read as a shell reads it, so that a quoted argument may hold a space. Exits with an error if an option does not exist.
+        parser().parse_args(shlex.split(command))
 
 
 def test_every_stage_kind_the_readme_names_in_its_tables_exists():
