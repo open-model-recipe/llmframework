@@ -103,6 +103,8 @@ def test_every_command_of_a_walkthrough_is_one_the_tool_has(number):
     for command in commands(SECTIONS[number]):
         parser().parse_args(command)
     typed = [command[0] for command in commands(SECTIONS[number])]
+    if typed and typed[-1] == "generate":  # trying the finished model comes after it
+        typed = typed[:-1]
     assert number == "2" or typed[-1] == "train" or typed[-2:] == ["train", "pack"], "a walkthrough ends with a trained model"
 
 
@@ -115,7 +117,9 @@ def test_a_walkthrough_converts_what_it_trains_on_and_names_it_in_the_recipe(num
     converted = [arguments.out for arguments in typed if arguments.command == "convert"]
     (train,) = [arguments for arguments in typed if arguments.command == "train"]
     assert len(train.data) == len(train.eval) == len(recipe.manifest_ids)
-    assert sorted(converted) == sorted(train.data + train.eval)
+    # Every folder trained on or judged on is converted, and nothing else is; a walkthrough may show
+    # more than one way to convert a folder.
+    assert set(converted) == set(train.data + train.eval) and len(converted) >= len(train.data + train.eval)
     (written,) = [arguments for arguments in typed if arguments.command == "recipe"]
     assert (written.data, written.eval) == (train.data, train.eval), "the train command is the one `recipe` prints"
     assert train.out == f"runs/{recipe.name}" and written.name == recipe.name

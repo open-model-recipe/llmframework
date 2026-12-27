@@ -677,15 +677,29 @@ python -m llmframework describe checkpoints/Qwen2.5-Coder-3B --name Qwen/Qwen2.5
 
 **Only upcycling, with no data.** If all you want is the model with its experts in
 place, one command writes it straight from the checkpoint, with no data, no training and
-no GPU, and you can stop here:
+no GPU. A second loads it in the terminal to try it, and you can stop here:
 
 ```
 python -m llmframework upcycle checkpoints/Qwen2.5-Coder-3B --experts 4 --pack --out checkpoints/Qwen2.5-Coder-3B-experts-packed
+python -m llmframework generate checkpoints/Qwen2.5-Coder-3B-experts-packed
 ```
 
-In a container: `docker run --rm -v ${PWD}:/work llmframework upcycle checkpoints/Qwen2.5-Coder-3B --experts 4 --pack --out checkpoints/Qwen2.5-Coder-3B-experts-packed`.
+`upcycle` takes a few minutes and says what the model's weights take. `generate` says
+where it loaded the model (the GPU, if PyTorch can use one) and in what precision, then
+continues each prompt you type, as plain text, until an empty line: give it the start of
+some code. For one prompt, add `--prompt "def fibonacci(n):" --max-new-tokens 100`.
+
+In a container, `generate` needs `-it` so that you can type, and `--gpus all` to use the GPU:
+
+```
+docker run --rm -v ${PWD}:/work llmframework upcycle checkpoints/Qwen2.5-Coder-3B --experts 4 --pack --out checkpoints/Qwen2.5-Coder-3B-experts-packed
+docker run --rm -it --gpus all -v ${PWD}:/work llmframework generate checkpoints/Qwen2.5-Coder-3B-experts-packed
+```
 
 That is a packed model, for running: 8.6 GB for the 3B model, 4.2 GB for the 1.5B one.
+On a GPU with less than 16 GB, add `--precision float16` to `generate` for the 3B model:
+a card without `bfloat16` arithmetic of its own runs the model in 32 bits otherwise,
+which is about 15 GB. If it still does not fit, upcycle with `--experts 2`.
 Its experts are untrained and start at zero, so it answers exactly as the model you gave
 it does; what the experts are for is only learned from data, which is the rest of this
 walkthrough. Without `--pack` the experts are written so that they can be trained later,
@@ -699,6 +713,31 @@ the result:
 python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --set part=training --out data/answers
 python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --set part=held_out --out eval/answers
 ```
+
+Each conversion reads the dump twice, which for Stack Overflow's (about 60 million
+posts) takes hours. It prints how far it is; nothing appears in the folder until the
+second reading. With `min_score=5` a full dump gave about 2.6 million records here.
+
+**If you converted every question**, with no `part`, the training data is the first
+command below, and the held-out set that goes with it is the second:
+
+```
+python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --out data/answers
+python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --set part=held_out --set held_out_every=1000 --out eval/answers
+```
+
+- The held-out questions are then in the training data too, so the result is judged on
+  questions it was trained on and scores better than it should. That is enough to try
+  the run; to judge a model, convert the training data with `part=training` as above.
+- `held_out_every=1000` keeps one question in a thousand in place of one in a hundred:
+  about 2,600 records, not 26,000. A stage reads the whole held-out set twice, before
+  and after training, so a smaller one saves time on a slow GPU. It can be used with
+  the `part=training` conversion above as it is: the two still share no question.
+- Without `--eval`, `train` runs but its stage ends as `blocked`, not `promoted`, and
+  nothing is exported: a held-out set is what a result is promoted on.
+- If a conversion ends with "the shards are written, but one could not be read back",
+  nothing has to be converted again: see
+  [If it does not run](../README.md#if-it-does-not-run).
 
 **3. Write the recipe:**
 
@@ -739,6 +778,12 @@ stages:
 ```
 python -m llmframework train recipe.yaml --data data/answers --eval eval/answers --out runs/qwen-coder-3b-experts --checkpoint Qwen/Qwen2.5-Coder-3B=checkpoints/Qwen2.5-Coder-3B
 python -m llmframework pack runs/qwen-coder-3b-experts/01-sft/export --out packed/qwen-coder-3b-experts
+```
+
+**5. Try it** in the terminal:
+
+```
+python -m llmframework generate packed/qwen-coder-3b-experts
 ```
 
 **What it needs.** Training holds, for every weight of every expert, the weight, its
