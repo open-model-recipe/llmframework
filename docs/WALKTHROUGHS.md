@@ -26,6 +26,7 @@ Pick the walkthrough that matches what you have:
 | The wish for a mixture-of-experts (MoE) model | [6. Train an MoE model from scratch](#6-train-an-moe-model-from-scratch) or [7. Convert a model to MoE](#7-convert-a-model-to-moe) |
 | The wish for a model with ternary weights and no attention | [9. Train a MatMul-free model](#9-train-a-matmul-free-model) |
 | A model you want more capacity in, for little extra memory | [10. Add ternary experts to a model](#10-add-ternary-experts-to-a-model) |
+| A model published as a GGUF file, to run and not to train | [Running a GGUF model with llama.cpp](#running-a-gguf-model-with-llamacpp) |
 
 ## How to run the commands
 
@@ -928,6 +929,79 @@ What to know:
 - **`pack` is the last step**, and what makes the experts small: the trained model holds
   them in full precision. Keep the trained model: a packed one cannot be trained further.
   The packed model keeps the precision of the model's own weights (16 bits here).
+
+## Running a GGUF model with llama.cpp
+
+This is not a way of training, and none of it is done by this tool: it is here because
+it is the answer to "how do I run a large model on a small GPU", which the walkthroughs
+above are not.
+
+**What a GGUF file is.** A finished model whose weights have been rounded to fewer bits
+(quantized), in the format the program [llama.cpp](https://github.com/ggml-org/llama.cpp)
+runs. Rounding needs no training and no data, and whoever publishes the file has already
+done it: you download a file and run it. The fewer the bits, the smaller the file and
+the lower the quality.
+
+**What it has to do with this tool: nothing, in either direction.**
+
+- This tool reads and writes safetensors. It does not read a GGUF file, so one cannot
+  be given to `train`, `upcycle`, `pack` or `generate`, and it does not write one.
+- A model with ternary experts (walkthrough 10) cannot be run by llama.cpp, which has no
+  such layer. It runs with `generate`.
+- Adding ternary experts never makes a model smaller: every weight the model had is
+  kept, and the experts are added. `pack` makes the *experts* small. To run a model in
+  less memory than its weights take, a quantized file is the way.
+
+**1. Install llama.cpp.** On Windows:
+
+```
+winget install llama.cpp
+```
+
+Run it in an ordinary terminal, not one opened as administrator, then open a new
+terminal so that its programs are found. For other systems, and for builds for a
+particular GPU, see [its install guide](https://github.com/ggml-org/llama.cpp/blob/master/docs/install.md).
+
+**2. Choose a file.** A repository of GGUF files holds one model at many sizes, named by
+their bits: `Q4_K_M` is about four bits a weight, `Q8_0` eight. Its page says what each
+needs. As an example, for `unsloth/Qwen4-35B-A3B-GGUF`, a 35-billion-weight
+mixture-of-experts model, its publisher gave these in December 2026:
+
+| File | Download | Memory, RAM and GPU together |
+|---|---|---|
+| `UD-IQ2_M` | 26.6 GB | 12 to 16 GB |
+| `UD-Q3_K_XL` | 30.9 GB | 17 to 19 GB |
+| `UD-IQ4_XS` | 32.0 GB | 21 to 25 GB |
+| `UD-Q4_K_M` | 35.2 GB | 21 to 25 GB |
+| `UD-Q5_K_S` | 41.3 GB | 26 to 28 GB |
+
+A model does not have to fit in the GPU: what does not fit stays in RAM and runs on
+the CPU, more slowly. A mixture-of-experts model suits this, because only a small part
+of it is used for each token. These figures are the publisher's, not measured here.
+
+**3. Run it.** `-hf` names the repository and the file, and downloads it the first time
+into a cache in your home folder, which needs that much free space:
+
+```
+llama-server -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M
+```
+
+Then open `http://localhost:8080` in a browser to talk to it. A model's page usually
+gives options to add for that model; for this one its publisher gave
+
+```
+llama-server -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+```
+
+**If it does not run:**
+
+| What you see | Cause | What to do |
+|---|---|---|
+| "The requested operation is not permitted from an administrator context" from `winget` | The terminal was opened as administrator, and the package installs for one user | Run the command in an ordinary terminal |
+| `llama-server` is not recognized | The terminal was open before the install finished, or the install made no shortcut | Open a new terminal. If it is still not found, `winget list llama.cpp` says whether it is installed; if it is, uninstall it (`winget uninstall llama.cpp`) and install it again from an ordinary terminal |
+| The model is refused as unknown, or fails to load | The llama.cpp you have is older than the model. A new model often needs a build from after its release | Update it (`winget upgrade llama.cpp`), or take a newer build from llama.cpp's releases |
+| It stops for lack of memory, or the machine becomes very slow | The file needs more memory than is free | Close what else holds memory (a container engine such as Docker Desktop holds several GB), or choose a file with fewer bits |
+| It runs, but slowly, and the GPU is idle | The build you have does not use your GPU, or nothing was put on it | The first lines it prints name the GPU it found. If there is none, install a build for your GPU from the install guide |
 
 ## When a command stops with an error
 
