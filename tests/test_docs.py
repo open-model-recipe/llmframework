@@ -184,6 +184,17 @@ def test_the_commands_for_a_smaller_gpu_train_the_recipe_they_write():
     parse_recipe({**recipe, "stages": [{**recipe["stages"][0], "params": shown}]})
 
 
+def test_walkthrough_10_gives_every_command_for_a_container_too():
+    """The same commands, word for word; training and writing text are given the GPU, and writing text a terminal."""
+    section = SECTIONS["10"]
+    plain = re.findall(r"^python -m llmframework (.+)$", section, re.MULTILINE)
+    contained = dict(reversed(pair) for pair in re.findall(r"^docker run --rm (.*?)-v \$\{PWD\}:/work llmframework (.+)$", section, re.MULTILINE))
+    assert set(contained) == set(plain) and len(plain) > 10
+    for command, flags in contained.items():
+        wanted = {"generate": "-it --gpus all ", "train": "--gpus all "}.get(command.split()[0], "")
+        assert flags == wanted, command
+
+
 def test_every_stage_of_every_walkthrough_goes_to_a_backend_that_can_run_it():
     from llmframework.backends.base import stage_method
     from llmframework.cli import choose_backend

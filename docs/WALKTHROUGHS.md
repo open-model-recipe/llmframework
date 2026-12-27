@@ -675,6 +675,12 @@ licence):
 python -m llmframework describe checkpoints/Qwen2.5-Coder-3B --name Qwen/Qwen2.5-Coder-3B
 ```
 
+In a container:
+
+```
+docker run --rm -v ${PWD}:/work llmframework describe checkpoints/Qwen2.5-Coder-3B --name Qwen/Qwen2.5-Coder-3B
+```
+
 **Only upcycling, with no data.** If all you want is the model with its experts in
 place, one command writes it straight from the checkpoint, with no data, no training and
 no GPU. A second loads it in the terminal to try it, and you can stop here:
@@ -689,7 +695,10 @@ where it loaded the model (the GPU, if PyTorch can use one) and in what precisio
 continues each prompt you type, as plain text, until an empty line: give it the start of
 some code. For one prompt, add `--prompt "def fibonacci(n):" --max-new-tokens 100`.
 
-In a container, `generate` needs `-it` so that you can type, and `--gpus all` to use the GPU:
+In a container, `generate` needs `-it` so that you can type, and `--gpus all` to use the
+GPU, as `train` does. The container commands in this walkthrough are for an image built
+from the code you have; after a `git pull`, see
+[how to run the commands](#how-to-run-the-commands).
 
 ```
 docker run --rm -v ${PWD}:/work llmframework upcycle checkpoints/Qwen2.5-Coder-3B --experts 4 --pack --out checkpoints/Qwen2.5-Coder-3B-experts-packed
@@ -714,6 +723,13 @@ python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange -
 python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --set part=held_out --out eval/answers
 ```
 
+In a container:
+
+```
+docker run --rm -v ${PWD}:/work llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --set part=training --out data/answers
+docker run --rm -v ${PWD}:/work llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --set part=held_out --out eval/answers
+```
+
 Each conversion reads the dump twice, which for Stack Overflow's (about 60 million
 posts) takes hours. It prints how far it is; nothing appears in the folder until the
 second reading. With `min_score=5` a full dump gave about 2.6 million records here.
@@ -724,6 +740,13 @@ command below, and the held-out set that goes with it is the second:
 ```
 python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --out data/answers
 python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --set part=held_out --set held_out_every=1000 --out eval/answers
+```
+
+In a container:
+
+```
+docker run --rm -v ${PWD}:/work llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --out data/answers
+docker run --rm -v ${PWD}:/work llmframework convert raw/stackoverflow.com.7z --format stackexchange --license CC-BY-SA-4.0 --set min_score=5 --set part=held_out --set held_out_every=1000 --out eval/answers
 ```
 
 - The held-out questions are then in the training data too, so the result is judged on
@@ -743,6 +766,12 @@ python -m llmframework convert raw/stackoverflow.com.7z --format stackexchange -
 
 ```
 python -m llmframework recipe --data data/answers --eval eval/answers --checkpoint Qwen/Qwen2.5-Coder-3B=checkpoints/Qwen2.5-Coder-3B --ternary-experts 4 --name qwen-coder-3b-experts
+```
+
+In a container:
+
+```
+docker run --rm -v ${PWD}:/work llmframework recipe --data data/answers --eval eval/answers --checkpoint Qwen/Qwen2.5-Coder-3B=checkpoints/Qwen2.5-Coder-3B --ternary-experts 4 --name qwen-coder-3b-experts
 ```
 
 ```yaml
@@ -780,10 +809,23 @@ python -m llmframework train recipe.yaml --data data/answers --eval eval/answers
 python -m llmframework pack runs/qwen-coder-3b-experts/01-sft/export --out packed/qwen-coder-3b-experts
 ```
 
+In a container:
+
+```
+docker run --rm --gpus all -v ${PWD}:/work llmframework train recipe.yaml --data data/answers --eval eval/answers --out runs/qwen-coder-3b-experts --checkpoint Qwen/Qwen2.5-Coder-3B=checkpoints/Qwen2.5-Coder-3B
+docker run --rm -v ${PWD}:/work llmframework pack runs/qwen-coder-3b-experts/01-sft/export --out packed/qwen-coder-3b-experts
+```
+
 **5. Try it** in the terminal:
 
 ```
 python -m llmframework generate packed/qwen-coder-3b-experts
+```
+
+In a container:
+
+```
+docker run --rm -it --gpus all -v ${PWD}:/work llmframework generate packed/qwen-coder-3b-experts
 ```
 
 **What it needs.** Training holds, for every weight of every expert, the weight, its
@@ -812,6 +854,12 @@ fewer layers, and steps 3 to 5 become the commands below. Convert the data as in
 python -m llmframework recipe --data data/answers --eval eval/answers --checkpoint Qwen/Qwen2.5-Coder-3B=checkpoints/Qwen2.5-Coder-3B --ternary-experts 2 --expert-layers last:1 --batch-size 1 --max-seq-len 512 --name qwen-coder-3b-experts --out recipe-11gb.yaml
 ```
 
+In a container:
+
+```
+docker run --rm -v ${PWD}:/work llmframework recipe --data data/answers --eval eval/answers --checkpoint Qwen/Qwen2.5-Coder-3B=checkpoints/Qwen2.5-Coder-3B --ternary-experts 2 --expert-layers last:1 --batch-size 1 --max-seq-len 512 --name qwen-coder-3b-experts --out recipe-11gb.yaml
+```
+
 Open `recipe-11gb.yaml` and add two settings to the stage's `params`, inside its braces:
 
 ```
@@ -832,9 +880,15 @@ python -m llmframework pack runs/qwen-coder-3b-experts/01-sft/export --out packe
 python -m llmframework generate packed/qwen-coder-3b-experts --precision float16
 ```
 
-In a container each is `docker run --rm --gpus all -v ${PWD}:/work llmframework` and
-then what follows `python -m llmframework`; `generate` also needs `-it`. A run that was
-interrupted goes on with the same `train` command and `--resume`.
+In a container:
+
+```
+docker run --rm --gpus all -v ${PWD}:/work llmframework train recipe-11gb.yaml --data data/answers --eval eval/answers --out runs/qwen-coder-3b-experts --checkpoint Qwen/Qwen2.5-Coder-3B=checkpoints/Qwen2.5-Coder-3B
+docker run --rm -v ${PWD}:/work llmframework pack runs/qwen-coder-3b-experts/01-sft/export --out packed/qwen-coder-3b-experts
+docker run --rm -it --gpus all -v ${PWD}:/work llmframework generate packed/qwen-coder-3b-experts --precision float16
+```
+
+A run that was interrupted goes on with the same `train` command and `--resume`.
 
 - **The 3B model is at the edge of such a card.** Two experts in one layer are about
   8.4 GB by arithmetic, before what a step holds, and this has not been run on one. If
