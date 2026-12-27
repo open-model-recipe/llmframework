@@ -805,12 +805,46 @@ the three fits an 11 GB card. Fewer experts cost in proportion (`--ternary-exper
 halves the training figure, less the model itself), and so do fewer layers:
 `--expert-layers last:3` gives experts to the last three layers only.
 
-**On an 11 GB GPU:** use the 1.5B model, and in the `recipe` command of step 3 write
-`--ternary-experts 2 --expert-layers last:3 --batch-size 1 --max-seq-len 512` in place of
-`--ternary-experts 4`. Then add `autocast: bf16` to the stage's `params` in the file it
-writes. By the same arithmetic that is about 7 GB before what a step holds; if training
-stops for lack of memory, write `last:2`. The README has
-[what fits such a card](../README.md#ternary-experts-on-an-11-gb-gpu) for each size.
+**On an 11 GB GPU**, four experts in every layer do not fit, so fewer experts go to
+fewer layers, and steps 3 to 5 become the commands below. Convert the data as in step 2.
+
+```
+python -m llmframework recipe --data data/answers --eval eval/answers --checkpoint Qwen/Qwen2.5-Coder-3B=checkpoints/Qwen2.5-Coder-3B --ternary-experts 2 --expert-layers last:1 --batch-size 1 --max-seq-len 512 --name qwen-coder-3b-experts --out recipe-11gb.yaml
+```
+
+Open `recipe-11gb.yaml` and add two settings to the stage's `params`, inside its braces:
+
+```
+    params: {batch_size: 1, epochs: 3, checkpoint_every: 500, learning_rate: 0.0001, trainable: experts, autocast: bf16, max_steps: 2000}
+```
+
+- `autocast: bf16` computes a step in 16 bits where that is safe, which halves what a
+  step holds.
+- `max_steps: 2000` ends the stage after that many steps. Without it the stage is three
+  passes over the data, which for millions of records at one a step is millions of
+  steps. Start small to see how fast your GPU is, then raise it.
+
+Then train, pack and try the result:
+
+```
+python -m llmframework train recipe-11gb.yaml --data data/answers --eval eval/answers --out runs/qwen-coder-3b-experts --checkpoint Qwen/Qwen2.5-Coder-3B=checkpoints/Qwen2.5-Coder-3B
+python -m llmframework pack runs/qwen-coder-3b-experts/01-sft/export --out packed/qwen-coder-3b-experts
+python -m llmframework generate packed/qwen-coder-3b-experts --precision float16
+```
+
+In a container each is `docker run --rm --gpus all -v ${PWD}:/work llmframework` and
+then what follows `python -m llmframework`; `generate` also needs `-it`. A run that was
+interrupted goes on with the same `train` command and `--resume`.
+
+- **The 3B model is at the edge of such a card.** Two experts in one layer are about
+  8.4 GB by arithmetic, before what a step holds, and this has not been run on one. If
+  training stops for lack of memory, use the 1.5B model, where
+  `--ternary-experts 2 --expert-layers last:3` is about 7 GB (`last:2` if that is still
+  too much). The README has
+  [what fits such a card](../README.md#ternary-experts-on-an-11-gb-gpu) for each size.
+- **There is an export to pack only if the stage is promoted**: the held-out loss must
+  be no worse after training than before. A stage that ends as `blocked` keeps its
+  checkpoints in the run folder.
 
 **The same with Qwen2.5-Coder-1.5B:** write `Qwen2.5-Coder-1.5B` wherever these commands
 say `Qwen2.5-Coder-3B` (the download, `describe`, and both `--checkpoint` options), and

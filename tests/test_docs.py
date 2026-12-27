@@ -115,12 +115,13 @@ def test_a_walkthrough_converts_what_it_trains_on_and_names_it_in_the_recipe(num
     (recipe,) = recipes(SECTIONS[number])
     typed = [parser().parse_args(command) for command in commands(SECTIONS[number])]
     converted = [arguments.out for arguments in typed if arguments.command == "convert"]
-    (train,) = [arguments for arguments in typed if arguments.command == "train"]
+    # The first of each is the walkthrough's own; one for a smaller GPU may follow it.
+    train = [arguments for arguments in typed if arguments.command == "train"][0]
     assert len(train.data) == len(train.eval) == len(recipe.manifest_ids)
     # Every folder trained on or judged on is converted, and nothing else is; a walkthrough may show
     # more than one way to convert a folder.
     assert set(converted) == set(train.data + train.eval) and len(converted) >= len(train.data + train.eval)
-    (written,) = [arguments for arguments in typed if arguments.command == "recipe"]
+    written = [arguments for arguments in typed if arguments.command == "recipe"][0]
     assert (written.data, written.eval) == (train.data, train.eval), "the train command is the one `recipe` prints"
     assert train.out == f"runs/{recipe.name}" and written.name == recipe.name
     if recipe.mode == "base":
@@ -136,7 +137,7 @@ def test_the_recipe_a_walkthrough_shows_is_the_one_its_recipe_command_writes(num
     yaml = pytest.importorskip("yaml")
     (block,) = re.findall(r"```yaml\n(# recipe.*?)```", SECTIONS[number], re.DOTALL)
     shown = yaml.safe_load(filled(block))
-    (typed,) = [arguments for arguments in map(parser().parse_args, commands(SECTIONS[number])) if arguments.command == "recipe"]
+    typed = [arguments for arguments in map(parser().parse_args, commands(SECTIONS[number])) if arguments.command == "recipe"][0]
     kinds = {"pretrain": "text", "sft": "conversation", "dpo": "preference", "kto": "feedback"}
     assert len(typed.data) == len(shown["stages"])
     data = [template.DataFolder(Path(folder), str(index) * 64, kinds[stage["kind"]], 4000, ("MIT",))
@@ -159,6 +160,28 @@ def test_the_recipe_a_walkthrough_shows_is_the_one_its_recipe_command_writes(num
 
     assert comparable(shown) == comparable(written)
     assert [("data" in stage) for stage in shown["stages"]] == [("data" in stage) for stage in written["stages"]]
+
+
+def test_the_commands_for_a_smaller_gpu_train_the_recipe_they_write():
+    """Walkthrough 10's second recipe: its train command is given the file, folders and model it names, the settings
+    the reader adds are ones a stage has, and the line shown is the one the command writes plus those two."""
+    yaml = pytest.importorskip("yaml")
+    typed = [parser().parse_args(command) for command in commands(SECTIONS["10"])]
+    written = [arguments for arguments in typed if arguments.command == "recipe"][1]
+    train = [arguments for arguments in typed if arguments.command == "train"][1]
+    pack, generate = typed[-2:]
+    assert (written.ternary_experts, written.expert_layers, written.batch_size, written.max_seq_len) == (2, "last:1", 1, 512)
+    assert train.recipe == written.out and (train.data, train.eval) == (written.data, written.eval)
+    assert train.checkpoint == [written.checkpoint] and train.out == f"runs/{written.name}"
+    assert (pack.command, pack.model) == ("pack", f"{train.out}/01-sft/export") and (generate.command, generate.model) == ("generate", pack.out)
+    (line,) = re.findall(r"^ +(params: \{.*max_steps.*\})$", SECTIONS["10"], re.MULTILINE)
+    shown = yaml.safe_load(line)["params"]
+    checkpoint = CheckpointInfo("Qwen/Qwen2.5-Coder-3B", "1" * 40, "2" * 64, 151936, "dense", "3" * 64, "other", 32768)
+    recipe = template.build([template.DataFolder(Path("data/answers"), "0" * 64, "conversation", 2_600_000, ("CC-BY-SA-4.0",))],
+                            checkpoint=checkpoint, tokenizer=None, name=written.name, method=written.method, max_seq_len=512,
+                            batch_size=1, max_gpu_hours=written.max_gpu_hours, ternary_experts=2, expert_layers=[35])  # fmt: skip
+    assert shown == {**recipe["stages"][0]["params"], "autocast": "bf16", "max_steps": 2000}
+    parse_recipe({**recipe, "stages": [{**recipe["stages"][0], "params": shown}]})
 
 
 def test_every_stage_of_every_walkthrough_goes_to_a_backend_that_can_run_it():
