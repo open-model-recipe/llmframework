@@ -318,6 +318,101 @@ def _upcycle(args: argparse.Namespace) -> int:
     return 0
 
 
+def _generate(args: argparse.Namespace) -> int:
+    """Load a model and write text with it: the continuation of each prompt, as it is written."""
+    source = Path(args.model)
+    if not (source / "config.json").is_file():
+        raise ValueError(f"no model in {source}: a model is a folder with a config.json")
+    if args.max_new_tokens < 1 or args.temperature < 0:
+        raise ValueError("--max-new-tokens is 1 or more, and --temperature 0 or more")
+    from llmframework.backends.reference import _libraries, _load, _tokenizer_file
+    from llmframework.devices import device_problem
+
+    torch, transformers, _ = _libraries()
+    from tokenizers import Tokenizer
+    from transformers.generation.streamers import BaseStreamer
+
+    tokenizer = Tokenizer.from_file(str(_tokenizer_file(source)))
+    if args.device == "auto":
+        device = "cuda" if torch.cuda.is_available() and device_problem(torch, "cuda") is None else "cpu"
+    else:
+        device = args.device
+        if device_problem(torch, device) is not None:
+            raise ValueError(device_problem(torch, device))
+    model = _load(transformers, source).eval()
+    writer = getattr(model, "base", model)  # a model with ternary experts writes through the model inside it
+    if not callable(getattr(writer, "generate", None)):
+        raise ValueError(f"the model in {source} is of a kind this command cannot write text with")
+    stored = next(parameter.dtype for parameter in model.parameters() if parameter.is_floating_point())
+    precision = args.precision
+    if precision is None and stored != torch.float32 and (device == "cpu" or (stored == torch.bfloat16 and not _fast_bf16(torch))):
+        precision = "float32"  # 16 bits is slow or missing where the hardware has no arithmetic for it
+    if precision is not None:
+        model = model.to(getattr(torch, precision))
+    model = model.to(device)
+    used = precision or str(stored).rsplit(".", 1)[-1]
+    held = sum(tensor.numel() * tensor.element_size() for tensor in list(model.parameters()) + list(model.buffers()))
+    print(f"Loaded {source} on {'the GPU' if device == 'cuda' else 'the CPU'} in {used}: {held / 2**30:.2f} GiB of weights.", flush=True)
+
+    class Printer(BaseStreamer):
+        """Prints what the model writes as it writes it."""
+
+        def __init__(self):
+            self.ids: list[int] = []
+            self.shown, self.prompt = "", True
+
+        def put(self, value):
+            if self.prompt:  # the first thing handed over is the prompt itself
+                self.prompt = False
+                return
+            self.ids += value.reshape(-1).tolist()
+            text = tokenizer.decode(self.ids)
+            if not text.endswith("\ufffd"):  # a character still waiting for its last bytes
+                print(text[len(self.shown):], end="", flush=True)
+                self.shown = text
+
+        def end(self):
+            print(flush=True)
+
+    end = getattr(model.config, "eos_token_id", None)
+    end = end[0] if isinstance(end, (list, tuple)) and end else end
+
+    def write(prompt: str) -> None:
+        ids = torch.tensor([tokenizer.encode(prompt).ids], device=device)
+        if not ids.numel():
+            raise ValueError("the prompt has no tokens")
+        sampling = {"do_sample": True, "temperature": args.temperature} if args.temperature > 0 else {"do_sample": False}
+        print(prompt, end="", flush=True)
+        with torch.no_grad():
+            writer.generate(ids, attention_mask=torch.ones_like(ids), max_new_tokens=args.max_new_tokens, streamer=Printer(),
+                            pad_token_id=end if isinstance(end, int) else 0, **sampling)  # fmt: skip
+
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # a console that cannot show a character shows a mark, not an error
+    if args.prompt is not None:
+        write(args.prompt)
+        return 0
+    print("Type a prompt and press Enter: the model continues it. An empty line or Ctrl+C ends.", flush=True)
+    while True:
+        try:
+            prompt = input("\n> ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not prompt.strip():
+            break
+        write(prompt)
+    return 0
+
+
+def _fast_bf16(torch) -> bool:
+    """Whether the GPU computes in bfloat16 itself, not by a slower stand-in."""
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
 def _ranges(numbers: Sequence[int]) -> str:
     """Whole numbers as written by hand: 0-3, 8, 20-27."""
     runs: list[list[int]] = []
@@ -744,6 +839,25 @@ def parser() -> argparse.ArgumentParser:
     seven.add_argument("--precision", choices=("float32", "float16", "bfloat16"),
                        help="with --pack: store everything else in this precision (default: as the model has it)")
     seven.set_defaults(run=_upcycle)
+
+    eight = commands.add_parser(
+        "generate",
+        help="load a model and write text with it, in the terminal",
+        description="Load a model and have it continue a prompt, printing the text as it is written. With no --prompt, "
+                    "it asks for prompts until an empty line. The prompt is continued as plain text: no chat template "
+                    "is applied. Any model `train` or `upcycle` can load is loaded, a packed one included.",
+    )  # fmt: skip
+    eight.add_argument("model", help="the model's folder: config.json, its weights and tokenizer.json")
+    eight.add_argument("--prompt", metavar="TEXT", help="the text to continue; without it, prompts are asked for one at a time")
+    eight.add_argument("--max-new-tokens", type=int, default=200, metavar="N", help="how much to write, in tokens (default 200)")
+    eight.add_argument("--temperature", type=float, default=0.0, metavar="T",
+                       help="0 (default): always the likeliest token, the same text every time. Above 0: sampled")
+    eight.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto",
+                       help="auto (default) uses a GPU if PyTorch can; cpu runs without one")
+    eight.add_argument("--precision", choices=("float32", "float16", "bfloat16"),
+                       help="run in this precision (default: as the model is stored, or float32 where the hardware "
+                            "has no fast 16-bit arithmetic)")  # fmt: skip
+    eight.set_defaults(run=_generate)
 
     six = commands.add_parser(
         "fetch",

@@ -62,6 +62,17 @@ docker build -t llmframework --build-arg TORCH="torch==2.14.1 torchvision torcha
 The walkthroughs write commands the first way. In a container, replace
 `python -m llmframework` with `docker run --rm --gpus all -v ${PWD}:/work llmframework`.
 
+The image holds the code it was built from. After a `git pull`, either build it again,
+or have the container use the code in your project folder by adding
+`-e PYTHONPATH=/work/src` (when the project folder is the repository itself):
+
+```
+docker run --rm --gpus all -e PYTHONPATH=/work/src -v ${PWD}:/work llmframework <command>
+```
+
+Without one of the two, a command or option added since the image was built is refused
+as "invalid choice" or "unrecognized arguments".
+
 A model to adapt is a folder holding `config.json`, the weights and `tokenizer.json`. One
 from the Hugging Face Hub is downloaded into such a folder with
 `python -m huggingface_hub.cli.hf download <model name> --local-dir checkpoints/base-model`.
@@ -664,6 +675,23 @@ licence):
 python -m llmframework describe checkpoints/Qwen2.5-Coder-3B --name Qwen/Qwen2.5-Coder-3B
 ```
 
+**Only upcycling, with no data.** If all you want is the model with its experts in
+place, one command writes it straight from the checkpoint, with no data, no training and
+no GPU, and you can stop here:
+
+```
+python -m llmframework upcycle checkpoints/Qwen2.5-Coder-3B --experts 4 --pack --out checkpoints/Qwen2.5-Coder-3B-experts-packed
+```
+
+In a container: `docker run --rm -v ${PWD}:/work llmframework upcycle checkpoints/Qwen2.5-Coder-3B --experts 4 --pack --out checkpoints/Qwen2.5-Coder-3B-experts-packed`.
+
+That is a packed model, for running: 8.6 GB for the 3B model, 4.2 GB for the 1.5B one.
+Its experts are untrained and start at zero, so it answers exactly as the model you gave
+it does; what the experts are for is only learned from data, which is the rest of this
+walkthrough. Without `--pack` the experts are written so that they can be trained later,
+and `--layers last:3` gives them to the last three layers only: see
+[upcycling without training](../README.md#upcycling-without-training).
+
 **2. Convert the data**, once for training and once for the questions held out to judge
 the result:
 
@@ -730,14 +758,14 @@ arithmetic from the models' published sizes: none of these runs has been made. T
 model does not fit one GPU in common use, the 1.5B model needs an 80 GB one, and none of
 the three fits an 11 GB card. Fewer experts cost in proportion (`--ternary-experts 2`
 halves the training figure, less the model itself), and so do fewer layers:
-`--expert-layers last:3` gives experts to the last three layers only, which is how the
-1.5B model is trained on an 11 GB card. The README has
-[what fits such a card](../README.md#ternary-experts-on-an-11-gb-gpu).
+`--expert-layers last:3` gives experts to the last three layers only.
 
-**Without training.** `python -m llmframework upcycle checkpoints/Qwen2.5-Coder-3B --experts 4 --pack --out checkpoints/Qwen2.5-Coder-3B-experts-packed`
-writes the model with its experts in place straight from the checkpoint, with no data
-and no GPU. Its experts are untrained and add nothing yet, so it answers as the model
-you gave it does: see [upcycling without training](../README.md#upcycling-without-training).
+**On an 11 GB GPU:** use the 1.5B model, and in the `recipe` command of step 3 write
+`--ternary-experts 2 --expert-layers last:3 --batch-size 1 --max-seq-len 512` in place of
+`--ternary-experts 4`. Then add `autocast: bf16` to the stage's `params` in the file it
+writes. By the same arithmetic that is about 7 GB before what a step holds; if training
+stops for lack of memory, write `last:2`. The README has
+[what fits such a card](../README.md#ternary-experts-on-an-11-gb-gpu) for each size.
 
 **The same with Qwen2.5-Coder-1.5B:** write `Qwen2.5-Coder-1.5B` wherever these commands
 say `Qwen2.5-Coder-3B` (the download, `describe`, and both `--checkpoint` options), and

@@ -16,6 +16,7 @@ for each way of training. This document is the rules.
    ternary experts without training it, a weight at a time.
 3. **A missing library** is reported by name with how to install it, not as a traceback
    (§2.1).
+4. **A `generate` command** (§2.1) loads a model and writes text with it in the terminal.
 
 ## What changed from v0.16
 
@@ -271,6 +272,13 @@ it is named, with how to install it, and no traceback is printed.
 - `upcycle MODEL --experts N --out DIR [--layers LAYERS] [--top-k K] [--init zero|copy] [--seed N] [--pack] [--precision float32|float16|bfloat16]`:
   writes a dense model as one with ternary experts, without training it (`X7`). `DIR`
   must be new or empty.
+- `generate MODEL [--prompt TEXT] [--max-new-tokens N] [--temperature T] [--device auto|cpu|cuda] [--precision float32|float16|bfloat16]`:
+  loads a model (any the reference backend loads, a packed one included) and prints the
+  continuation of the prompt as it is written; without `--prompt`, of each line typed
+  until an empty one. The prompt is plain text: no chat template is applied. With a
+  temperature of 0 (the default) the likeliest token is always taken. It says which
+  device and precision the model runs in; a model stored in 16 bits runs in 32 where the
+  hardware has no arithmetic for its precision, unless `--precision` says otherwise.
 - `pack MODEL --out DIR [--precision float32|float16|bfloat16]`: writes a model with
   ternary experts for running (`X6`). `DIR` must be new or empty.
 

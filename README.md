@@ -89,7 +89,7 @@ Installed with this Python:
   ...
 GPU: NVIDIA GeForce GTX 1080 Ti. PyTorch can train on it.
 
-Ready. Commands are typed as:  python -m llmframework <command>   (fetch, convert, recipe, train, upcycle, pack, describe)
+Ready. Commands are typed as:  python -m llmframework <command>   (fetch, convert, recipe, train, upcycle, pack, generate, describe)
 ```
 
 | Option | Use it when |
@@ -137,6 +137,17 @@ docker build -t llmframework --build-arg TORCH="torch==2.14.1 torchvision torcha
 This page writes commands the first way. In a container, replace `python -m llmframework`
 with `docker run --rm --gpus all -v ${PWD}:/work llmframework`. Paths in a command are
 relative to your project folder.
+
+The image holds the code it was built from. After a `git pull`, either build it again,
+or have the container use the code in your project folder by adding
+`-e PYTHONPATH=/work/src` (when the project folder is the repository itself):
+
+```
+docker run --rm --gpus all -e PYTHONPATH=/work/src -v ${PWD}:/work llmframework <command>
+```
+
+Without one of the two, a command or option added since the image was built is refused
+as "invalid choice" or "unrecognized arguments".
 
 So far the project has been run on Windows, and on Linux inside a container. Both are
 meant to work; Linux outside a container has not been tried yet.
@@ -1190,6 +1201,37 @@ What to know:
   Qwen2.5-Coder-1.5B are about 18.5 GB on disk, beside the model's 3.1 GB. Packed they
   are about 1.2 GB. `--layers` reduces both in proportion.
 
+#### Trying a model in the terminal
+
+`generate` loads a model and continues what you type, printing the text as it is
+written. It loads any model this project can: an ordinary checkpoint, one with experts,
+a packed one.
+
+```
+python -m llmframework generate checkpoints/Qwen2.5-Coder-1.5B-experts-packed
+python -m llmframework generate checkpoints/Qwen2.5-Coder-1.5B-experts-packed --prompt "def fibonacci(n):" --max-new-tokens 100
+```
+
+The first asks for prompts until an empty line; the second writes one continuation and
+ends. In a container the first needs `-it`, so that you can type:
+`docker run --rm -it --gpus all -v ${PWD}:/work llmframework generate checkpoints/Qwen2.5-Coder-1.5B-experts-packed`.
+
+| Option | Default | Means |
+|---|---|---|
+| `--prompt TEXT` | asks for prompts | The text to continue |
+| `--max-new-tokens N` | `200` | How much to write |
+| `--temperature T` | `0` | `0`: always the likeliest token, so the same text every time. Above 0: sampled |
+| `--device` | `auto` | `auto` uses a GPU if PyTorch can use one; `cpu` runs without |
+| `--precision` | as stored | `float32`, `float16` or `bfloat16`. Without it a model stored in 16 bits runs in 32 on a CPU, and on a GPU that has no `bfloat16` arithmetic of its own |
+
+- **It uses the GPU when there is one**, and says where the model was loaded and in what
+  precision. In a container that needs `--gpus all`.
+- **The prompt is continued as plain text.** No chat template is applied, which is right
+  for a base model such as Qwen2.5-Coder: give it the start of what you want written.
+- **A packed model is slower a token** than its size suggests: each expert's matrix is
+  rebuilt from its two bits whenever it is used.
+- It has been run on a CPU with small models; not yet on a GPU.
+
 #### Ternary experts on an 11 GB GPU
 
 Training holds 16 bytes for every expert weight, so what fits is decided by how many
@@ -1318,6 +1360,7 @@ says why and stops.
 
 | What you see | Cause | What to do |
 |---|---|---|
+| In a container: "invalid choice" for a command, or "unrecognized arguments" for an option, that this page describes | The image was built before that command or option was added: it holds the code it was built from | Build the image again, or add `-e PYTHONPATH=/work/src` to the `docker run` command so that it uses the code in your project folder |
 | "this command needs the Python package '...', which is not installed in this Python" | Only `convert` and `fetch` run without the libraries: `describe`, `recipe`, `train` and `pack` need them, and this Python does not have them | Run `python install.py`, or run the command in the container image: `docker run --rm --gpus all -v ${PWD}:/work llmframework COMMAND ...` |
 | "This Python installs packages into a folder whose path is too long for Windows", or `pip` fails with a path-length `OSError` | The Microsoft Store Python installs into a very long path, and PyTorch's files do not fit in the 260 characters Windows allows | Install into an environment in a short path, which one command makes: `python install.py --venv C:\llmvenv` (with `--older-gpu` if you use it), then run commands as `C:\llmvenv\Scripts\python -m llmframework ...` |
 | "PyTorch is a CPU-only build" | On Windows `pip install torch` installs the CPU build | Install again, naming a CUDA build: `python install.py --torch "..."` with what [pytorch.org](https://pytorch.org/get-started/locally/) gives for your card (`torch`, `torchvision` and `torchaudio` together) |

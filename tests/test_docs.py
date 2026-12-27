@@ -31,7 +31,8 @@ def test_the_quick_start_recipe_is_the_one_the_recipe_command_writes():
     yaml = pytest.importorskip("yaml")
     block = re.search(r"```yaml\n(# recipe\.yaml.*?)```", README, re.DOTALL).group(1)
     shown = yaml.safe_load(block)
-    (typed,) = [parser().parse_args(line.split()) for line in re.findall(r"^python -m llmframework (recipe .+)$", README, re.MULTILINE)]
+    # The first `recipe` command in the README is the quick start's; later sections show others.
+    typed = [parser().parse_args(line.split()) for line in re.findall(r"^python -m llmframework (recipe .+)$", README, re.MULTILINE)][0]
     data = [template.DataFolder(Path(typed.data[0]), "<the manifest id of data>", "text", 5310, ("CC-BY-4.0",))]
     checkpoint = CheckpointInfo("my-org/base-model", "<the model's revision>", "<the hash of its tokenizer>", 32000, "dense", "0" * 64,
                                 "apache-2.0", 4096)  # fmt: skip

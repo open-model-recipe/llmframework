@@ -894,3 +894,27 @@ def test_the_upcycle_command_writes_the_model_and_a_run_then_trains_its_experts(
     assert rendered["model"]["router_start_batches"] == te.ROUTER_START_BATCHES
     trained = te.load_model(result.checkpoint if (result.checkpoint / "config.json").is_file() else result.exported)
     assert trained.config.routers_started is True and trained.config.expert_layers == [count - 1]
+
+
+# ------------------------------------------------------------------- writing text in the terminal
+
+
+def test_the_generate_command_loads_a_model_and_writes_text_with_it(world, base, tmp_path, capsys, monkeypatch):
+    packed = tmp_path / "packed"
+    te.upcycle_checkpoint(base.path, packed, experts=EXPERTS, packed=True)
+    arguments = ["--prompt", "the cat", "--max-new-tokens", "6", "--device", "cpu"]
+    assert main(["generate", str(base.path), *arguments]) == 0
+    dense = capsys.readouterr().out
+    assert "on the CPU in float32" in dense and "\nthe cat" in dense
+    assert main(["generate", str(packed), *arguments]) == 0
+    upcycled = capsys.readouterr().out
+    assert upcycled.split("\n", 1)[1] == dense.split("\n", 1)[1], "experts that start at zero: the same text as the model it was made from"
+    assert len(dense.split("\n", 1)[1].strip()) > len("the cat"), "something was written"
+
+    typed = iter(["the cat", ""])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(typed))
+    assert main(["generate", str(packed), "--max-new-tokens", "4", "--device", "cpu"]) == 0
+    said = capsys.readouterr().out
+    assert "Type a prompt" in said and said.count("the cat") == 1
+    assert main(["generate", str(tmp_path / "nothing")]) == 2 and "no model in" in capsys.readouterr().err
+    assert main(["generate", str(packed), "--prompt", "x", "--max-new-tokens", "0"]) == 2
