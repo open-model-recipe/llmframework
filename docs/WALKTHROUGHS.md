@@ -980,7 +980,8 @@ the CPU, more slowly. A mixture-of-experts model suits this, because only a smal
 of it is used for each token. These figures are the publisher's, not measured here.
 
 **3. Run it.** `-hf` names the repository and the file, and downloads it the first time
-into a cache in your home folder, which needs that much free space:
+into the Hugging Face cache in your home folder (`.cache/huggingface`), which needs that
+much free space:
 
 ```
 llama-server -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M
@@ -993,6 +994,21 @@ gives options to add for that model; for this one its publisher gave
 llama-server -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
 ```
 
+**On a GPU smaller than the model, add `--cpu-moe`.** llama.cpp puts as much of a model
+on the GPU as it judges will fit, and for this model on an 11 GB GPU it judged too
+much: loading stopped with `unable to allocate Vulkan0 buffer`. `--cpu-moe` keeps the
+experts of a mixture-of-experts model, which are most of it, in RAM, and puts the rest
+on the GPU:
+
+```
+llama-server -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M --cpu-moe --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+```
+
+That is how this file was loaded on an 11 GB GPU with 32 GB of RAM. If the GPU then has
+memory to spare, `--n-cpu-moe N` in its place keeps the experts of only the first `N`
+layers in RAM (this model has 40): lower `N` until it no longer fits. For a model that
+is not a mixture of experts, `-ngl N` is the number of layers put on the GPU.
+
 **If it does not run:**
 
 | What you see | Cause | What to do |
@@ -1000,8 +1016,9 @@ llama-server -hf unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M --load-mode mmap --lazy-mo
 | "The requested operation is not permitted from an administrator context" from `winget` | The terminal was opened as administrator, and the package installs for one user | Run the command in an ordinary terminal |
 | `llama-server` is not recognized | The terminal was open before the install finished, or the install made no shortcut | Open a new terminal. If it is still not found, `winget list llama.cpp` says whether it is installed; if it is, uninstall it (`winget uninstall llama.cpp`) and install it again from an ordinary terminal |
 | The model is refused as unknown, or fails to load | The llama.cpp you have is older than the model. A new model often needs a build from after its release | Update it (`winget upgrade llama.cpp`), or take a newer build from llama.cpp's releases |
+| Loading stops with `ErrorOutOfDeviceMemory` or `unable to allocate Vulkan0 buffer` (another build names its own backend, such as `CUDA0`) | More of the model was put on the GPU than its memory holds | Add `--cpu-moe` for a mixture-of-experts model, or `-ngl N` with fewer layers, as above. Close other programs that use the GPU. `-ngl 0` runs on the CPU alone, which is slow but shows whether the model loads at all |
 | It stops for lack of memory, or the machine becomes very slow | The file needs more memory than is free | Close what else holds memory (a container engine such as Docker Desktop holds several GB), or choose a file with fewer bits |
-| It runs, but slowly, and the GPU is idle | The build you have does not use your GPU, or nothing was put on it | The first lines it prints name the GPU it found. If there is none, install a build for your GPU from the install guide |
+| It runs, but slowly, and the GPU is idle | The build you have does not use your GPU, or nothing was put on it | The first lines it prints name the GPU it found. If there is none, install a build for your GPU from the install guide. The build `winget` installs on Windows uses Vulkan, which NVIDIA, AMD and Intel GPUs all have |
 
 ## When a command stops with an error
 
