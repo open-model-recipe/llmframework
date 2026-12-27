@@ -149,7 +149,9 @@ recipe are in [docs/WALKTHROUGHS.md](docs/WALKTHROUGHS.md).
 
 You need raw files and a model to adapt: a folder in the `transformers` layout, holding
 `config.json`, the weights and `tokenizer.json`. A model from the Hugging Face Hub is
-downloaded into one with `hf download <model name> --local-dir checkpoints/base-model`.
+downloaded into one with
+`python -m huggingface_hub.cli.hf download <model name> --local-dir checkpoints/base-model`
+(the Hub's own `hf` command, run through Python so that it is found wherever it was installed).
 A project is one folder, and what is in it has a fixed place:
 
 ```

@@ -64,7 +64,7 @@ The walkthroughs write commands the first way. In a container, replace
 
 A model to adapt is a folder holding `config.json`, the weights and `tokenizer.json`. One
 from the Hugging Face Hub is downloaded into such a folder with
-`hf download <model name> --local-dir checkpoints/base-model`.
+`python -m huggingface_hub.cli.hf download <model name> --local-dir checkpoints/base-model`.
 
 ## Converting is the same command for every way of training
 
@@ -648,8 +648,12 @@ before you start.
 itself; the tool that does is installed with it:
 
 ```
-hf download Qwen/Qwen2.5-Coder-3B --local-dir checkpoints/Qwen2.5-Coder-3B
+python -m huggingface_hub.cli.hf download Qwen/Qwen2.5-Coder-3B --local-dir checkpoints/Qwen2.5-Coder-3B
 ```
+
+This is the Hugging Face Hub's `hf` command, run through Python: typed as `hf download ...`
+it works only where Python's scripts folder is on the `PATH`, and otherwise the shell
+says that `hf` is not recognized.
 
 In a container: `docker run --rm -v ${PWD}:/work --entrypoint hf llmframework download Qwen/Qwen2.5-Coder-3B --local-dir checkpoints/Qwen2.5-Coder-3B`.
 
